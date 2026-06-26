@@ -271,7 +271,6 @@ impl RunspacePool {
             if input.is_empty() {
                 result.push(AcceptResponsResult::ReceiveResponse { desired_streams });
             } else {
-                // Feed the input, then receive the command's output.
                 let send_xml = self.send_pipeline_input(pipeline_id, &input)?;
                 result.push(AcceptResponsResult::SendThenReceive {
                     send_xml,

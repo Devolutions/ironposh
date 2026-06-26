@@ -19,7 +19,7 @@ pub struct PipelineCommand {
 }
 
 /// Represents a pipeline specification at the API boundary
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineSpec {
     pub commands: Vec<PipelineCommand>,
     /// Objects to feed to the pipeline as input. When non-empty the pipeline is

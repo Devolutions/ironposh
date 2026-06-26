@@ -58,11 +58,20 @@ fn piped_stdin_is_fed_to_remote_pipeline() {
         out.status.success(),
         "command failed. stdout={stdout} stderr={stderr}"
     );
-    for needle in ["GOT:alpha", "GOT:beta"] {
-        assert!(
-            stdout.contains(needle),
-            "expected {needle:?} in output (pipeline input not delivered?). \
-             stdout={stdout} stderr={stderr}"
-        );
-    }
+
+    // Exact ordered delivery: each input arrives once, in order (catches drops,
+    // duplicates, and reordering). `GOT:` slicing also drops any terminal-escape
+    // prefix on the first line.
+    let got: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            line.find("GOT:").map(|i| line[i..].to_string())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        ["GOT:alpha", "GOT:beta"],
+        "pipeline input not delivered in order. stdout={stdout} stderr={stderr}"
+    );
 }

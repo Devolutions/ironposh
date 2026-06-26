@@ -266,6 +266,9 @@ impl RunspacePool {
     /// Send pending pipeline input to a created command: one `PIPELINE_INPUT`
     /// per object followed by `END_OF_PIPELINE_INPUT`. Returns the WS-Man Send
     /// request XML (all fragments ride one Send as separate `<rsp:Stream>`s).
+    ///
+    /// FIXME: all input rides a single Send, so very large input can exceed
+    /// `MaxEnvelopeSize`; chunk across ordered Sends (EOF in the last) as a follow-up.
     pub(crate) fn send_pipeline_input(
         &mut self,
         command_id: Uuid,
@@ -277,23 +280,15 @@ impl RunspacePool {
         let mut arguments = Vec::new();
         for value in input {
             let msg = PipelineInput::new(value.clone());
-            let fragmented = self
+            let fragments = self
                 .fragmenter
                 .fragment(&msg, rpid, Some(command_id), None)?;
-            arguments.extend(
-                fragmented
-                    .into_iter()
-                    .map(|b| base64::engine::general_purpose::STANDARD.encode(&b[..])),
-            );
+            arguments.extend(encode_fragments(fragments));
         }
-        let fragmented =
+        let fragments =
             self.fragmenter
                 .fragment(&EndOfPipelineInput, rpid, Some(command_id), None)?;
-        arguments.extend(
-            fragmented
-                .into_iter()
-                .map(|b| base64::engine::general_purpose::STANDARD.encode(&b[..])),
-        );
+        arguments.extend(encode_fragments(fragments));
 
         let request =
             self.shell
@@ -301,4 +296,12 @@ impl RunspacePool {
         let element: ironposh_xml::builder::Element<'_> = request.into();
         Ok(element.to_xml_string()?)
     }
+}
+
+/// Base64-encode PSRP fragments for the WS-Man Send `<rsp:Stream>` payloads.
+fn encode_fragments(fragments: Vec<Vec<u8>>) -> Vec<String> {
+    fragments
+        .into_iter()
+        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes[..]))
+        .collect()
 }

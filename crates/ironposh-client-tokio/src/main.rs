@@ -188,7 +188,9 @@ async fn main() -> anyhow::Result<()> {
                 Vec::new()
             } else {
                 let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf).ok();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| anyhow::anyhow!("failed to read piped stdin: {e}"))?;
                 buf.lines()
                     .map(|line| {
                         ironposh_psrp::PsValue::Primitive(ironposh_psrp::PsPrimitiveValue::Str(
