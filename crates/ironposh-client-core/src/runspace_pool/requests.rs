@@ -240,15 +240,65 @@ impl RunspacePool {
         uuid: Uuid,
         spec: PipelineSpec,
     ) -> Result<String, PwshCoreError> {
+        let PipelineSpec { commands, input } = spec;
+
         // 1) Create the pipeline
         let handle = self.init_pipeline(uuid)?;
 
         // 2) Add all commands from the spec
-        for cmd in spec.commands {
+        for cmd in commands {
             self.add_command(&handle, cmd)?;
         }
 
-        // 3) Invoke the pipeline using existing logic
+        // 3) Stash any input; it is sent once the server creates the command
+        //    (the CommandResponse path in `incoming` drives the actual send).
+        if !input.is_empty() {
+            self.pipelines
+                .get_mut(&handle.id())
+                .ok_or(PwshCoreError::InvalidState("Pipeline handle not found"))?
+                .set_input(input);
+        }
+
+        // 4) Invoke the pipeline using existing logic
         self.invoke_pipeline_request(&handle)
+    }
+
+    /// Send pending pipeline input to a created command: one `PIPELINE_INPUT`
+    /// per object followed by `END_OF_PIPELINE_INPUT`. Returns the WS-Man Send
+    /// request XML (all fragments ride one Send as separate `<rsp:Stream>`s).
+    pub(crate) fn send_pipeline_input(
+        &mut self,
+        command_id: Uuid,
+        input: &[ironposh_psrp::PsValue],
+    ) -> Result<String, PwshCoreError> {
+        use ironposh_psrp::{EndOfPipelineInput, PipelineInput};
+
+        let rpid = self.id;
+        let mut arguments = Vec::new();
+        for value in input {
+            let msg = PipelineInput::new(value.clone());
+            let fragmented = self
+                .fragmenter
+                .fragment(&msg, rpid, Some(command_id), None)?;
+            arguments.extend(
+                fragmented
+                    .into_iter()
+                    .map(|b| base64::engine::general_purpose::STANDARD.encode(&b[..])),
+            );
+        }
+        let fragmented =
+            self.fragmenter
+                .fragment(&EndOfPipelineInput, rpid, Some(command_id), None)?;
+        arguments.extend(
+            fragmented
+                .into_iter()
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(&b[..])),
+        );
+
+        let request =
+            self.shell
+                .send_data_request(&self.connection, Some(command_id), &arguments)?;
+        let element: ironposh_xml::builder::Element<'_> = request.into();
+        Ok(element.to_xml_string()?)
     }
 }

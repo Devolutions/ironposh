@@ -1060,6 +1060,7 @@ mod tests {
                 commands: vec![ironposh_client_core::pipeline::PipelineCommand::new_script(
                     "test".to_string(),
                 )],
+                input: Vec::new(),
             },
         });
 
@@ -1123,6 +1124,7 @@ mod tests {
                     commands: vec![ironposh_client_core::pipeline::PipelineCommand::new_script(
                         "prompt".to_string(),
                     )],
+                    input: Vec::new(),
                 },
             });
 

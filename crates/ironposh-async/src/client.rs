@@ -4,6 +4,7 @@ use futures::channel::mpsc::Receiver;
 use ironposh_client_core::connector::{WinRmConfig, active_session::UserEvent};
 use ironposh_client_core::pipeline::{PipelineCommand, PipelineSpec};
 use ironposh_client_core::powershell::PipelineHandle;
+use ironposh_psrp::PsValue;
 use tracing::instrument;
 
 use crate::{
@@ -114,7 +115,10 @@ impl RemoteAsyncPowershellClient {
             .pipeline_input_tx
             .send(connection::PipelineInput::Invoke {
                 uuid: uuid::Uuid::new_v4(),
-                spec: PipelineSpec { commands },
+                spec: PipelineSpec {
+                    commands,
+                    input: Vec::new(),
+                },
                 response_tx: tx,
             })
             .await
@@ -132,6 +136,17 @@ impl RemoteAsyncPowershellClient {
     /// Execute a PowerShell script and return raw PSRP output objects (no Out-String formatting).
     #[instrument(skip(self))]
     pub async fn send_script_raw(&mut self, script: String) -> anyhow::Result<Receiver<UserEvent>> {
+        self.send_script_raw_with_input(script, Vec::new()).await
+    }
+
+    /// Like [`Self::send_script_raw`] but also feeds `input` objects to the
+    /// pipeline (sent as `PIPELINE_INPUT` once the command is created).
+    #[instrument(skip(self, input))]
+    pub async fn send_script_raw_with_input(
+        &mut self,
+        script: String,
+        input: Vec<PsValue>,
+    ) -> anyhow::Result<Receiver<UserEvent>> {
         let commands = vec![PipelineCommand::new_script(script)];
 
         let (tx, rx) = futures::channel::mpsc::channel(10);
@@ -140,7 +155,7 @@ impl RemoteAsyncPowershellClient {
             .pipeline_input_tx
             .send(connection::PipelineInput::Invoke {
                 uuid: uuid::Uuid::new_v4(),
-                spec: PipelineSpec { commands },
+                spec: PipelineSpec { commands, input },
                 response_tx: tx,
             })
             .await
@@ -165,6 +180,7 @@ impl RemoteAsyncPowershellClient {
                 uuid: uuid::Uuid::new_v4(),
                 spec: PipelineSpec {
                     commands: vec![PipelineCommand::new_command(command)],
+                    input: Vec::new(),
                 },
                 response_tx: tx,
             })

@@ -180,6 +180,25 @@ async fn main() -> anyhow::Result<()> {
         // Non-interactive mode: execute command and exit
         info!(command = %command, "executing command in non-interactive mode");
 
+        // When stdin is piped (not a TTY), forward each line as pipeline input,
+        // so `echo data | client -c '$input | ...'` feeds the remote pipeline.
+        let pipeline_input: Vec<ironposh_psrp::PsValue> = {
+            use std::io::{IsTerminal, Read};
+            if std::io::stdin().is_terminal() {
+                Vec::new()
+            } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).ok();
+                buf.lines()
+                    .map(|line| {
+                        ironposh_psrp::PsValue::Primitive(ironposh_psrp::PsPrimitiveValue::Str(
+                            line.to_string(),
+                        ))
+                    })
+                    .collect()
+            }
+        };
+
         // Spawn connection task
         let mut connection_handle = tokio::spawn(connection_task);
 
@@ -196,7 +215,7 @@ async fn main() -> anyhow::Result<()> {
 
         // Execute command (raw output to inspect PSValue representation)
         let stream_or_dead = tokio::select! {
-            res = client.send_script_raw(command) => Some(res?),
+            res = client.send_script_raw_with_input(command, pipeline_input) => Some(res?),
             joined = &mut connection_handle => {
                 connection_error = Some(describe_connection_end(joined));
                 None

@@ -1,6 +1,6 @@
 use crate::{
     MessageType,
-    ps_value::{PsObjectWithType, PsPrimitiveValue, PsValue},
+    ps_value::{ComplexObject, PsObjectWithType, PsValue},
 };
 
 /// PIPELINE_INPUT (MS-PSRP §2.2.2.17): client → server. The message data *is* the
@@ -26,9 +26,11 @@ impl PsObjectWithType for PipelineInput {
     }
 }
 
-/// END_OF_PIPELINE_INPUT (MS-PSRP §2.2.2.18): client → server. Closes the input
-/// collection for a pipeline. The reference implementation sends a null data
-/// object, so the body is `<Nil/>`.
+/// END_OF_PIPELINE_INPUT (MS-PSRP §2.2.2.18): client → server.
+///
+/// Closes the input collection for a pipeline. The body is an empty object
+/// (`<Obj/>`) — the `pwrshplugin` server rejects a `<Nil/>` body with
+/// "Deserialized remoting data is null", so it must be an (empty) object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndOfPipelineInput;
 
@@ -38,7 +40,7 @@ impl PsObjectWithType for EndOfPipelineInput {
     }
 
     fn to_ps_object(&self) -> PsValue {
-        PsValue::Primitive(PsPrimitiveValue::Nil)
+        PsValue::Object(ComplexObject::default())
     }
 }
 
@@ -46,6 +48,7 @@ impl PsObjectWithType for EndOfPipelineInput {
 mod tests {
     use super::*;
     use crate::PowerShellRemotingMessage;
+    use crate::ps_value::PsPrimitiveValue;
     use uuid::Uuid;
 
     #[test]
@@ -66,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn end_of_pipeline_input_is_a_null_typed_message() {
+    fn end_of_pipeline_input_carries_an_empty_object() {
         let msg = PowerShellRemotingMessage::from_ps_message(
             &EndOfPipelineInput,
             Uuid::nil(),
@@ -75,9 +78,10 @@ mod tests {
         .expect("build message");
         assert_eq!(msg.message_type, MessageType::EndOfPipelineInput);
         let xml = String::from_utf8(msg.data).unwrap();
+        // Must be an (empty) object, not <Nil/> — the server rejects a null body.
         assert!(
-            xml.contains("<Nil"),
-            "end-of-input body should be a null object: {xml}"
+            xml.contains("<Obj") && !xml.contains("<Nil"),
+            "end-of-input body should be an empty object: {xml}"
         );
     }
 }

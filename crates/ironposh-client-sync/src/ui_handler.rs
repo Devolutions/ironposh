@@ -55,6 +55,7 @@ impl UIHanlder {
                             PipelineCommand::new_script(command.to_string()),
                             PipelineCommand::new_output_stream(),
                         ],
+                        input: Vec::new(),
                     };
 
                     let uuid = uuid::Uuid::new_v4();

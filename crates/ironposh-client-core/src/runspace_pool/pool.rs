@@ -366,9 +366,12 @@ impl RunspacePool {
         pipeline.set_state(PsInvocationState::Running);
         info!(pipeline_id = %handle.id(), "Invoking pipeline");
 
-        // Convert business pipeline to protocol pipeline and build CreatePipeline message
+        // Convert business pipeline to protocol pipeline and build CreatePipeline message.
+        // NoInput=false tells the server to expect PIPELINE_INPUT for this command.
+        let no_input = pipeline.input.is_empty();
         let protocol_pipeline = pipeline.to_protocol_pipeline();
         let create_pipeline = CreatePipeline::builder()
+            .no_input(no_input)
             .pipeline(protocol_pipeline)
             .host_info(self.host_info.clone())
             .apartment_state(self.apartment_state)

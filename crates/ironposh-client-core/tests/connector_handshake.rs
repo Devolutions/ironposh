@@ -414,6 +414,7 @@ fn fault_on_other_connection_while_disconnecting_is_tolerated() {
             uuid: uuid::Uuid::new_v4(),
             spec: PipelineSpec {
                 commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
+                input: Vec::new(),
             },
         })
         .expect("invoke pipeline");
@@ -531,6 +532,7 @@ fn reconnect_resumes_active_pipeline_streams() {
             uuid: pipeline_id,
             spec: PipelineSpec {
                 commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
+                input: Vec::new(),
             },
         })
         .expect("invoke pipeline");
@@ -603,6 +605,7 @@ fn reconnect_ignores_stale_traffic_before_real_response() {
             uuid: uuid::Uuid::new_v4(),
             spec: PipelineSpec {
                 commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
+                input: Vec::new(),
             },
         })
         .expect("invoke pipeline");
@@ -714,6 +717,7 @@ fn invoke_while_disconnected_emits_terminal_pipeline_finished() {
             uuid,
             spec: PipelineSpec {
                 commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
+                input: Vec::new(),
             },
         })
         .expect("invoke while disconnected must be non-fatal");
@@ -747,6 +751,7 @@ fn straggler_from_retired_connection_is_ignored_even_when_opened() {
             uuid: uuid::Uuid::new_v4(),
             spec: PipelineSpec {
                 commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
+                input: Vec::new(),
             },
         })
         .expect("invoke");
@@ -788,6 +793,7 @@ fn straggler_from_retired_connection_is_ignored_even_when_opened() {
             uuid: fresh,
             spec: PipelineSpec {
                 commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
+                input: Vec::new(),
             },
         })
         .expect("invoke");

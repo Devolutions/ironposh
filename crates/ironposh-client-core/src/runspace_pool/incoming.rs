@@ -255,18 +255,29 @@ impl RunspacePool {
         if soap_envelope.body.as_ref().command_response.is_some() {
             let pipeline_id = self.shell.accept_commannd_response(&soap_envelope)?;
 
-            self.pipelines
-                .get_mut(&pipeline_id)
-                .ok_or_else(|| {
+            // Take any pending input out of the pipeline now that the command
+            // exists; `take` makes the send happen at most once.
+            let input = {
+                let pipeline = self.pipelines.get_mut(&pipeline_id).ok_or_else(|| {
                     crate::PwshCoreError::InvalidResponse(
                         "Pipeline not found for command response".into(),
                     )
-                })?
-                .set_state(PsInvocationState::Running);
+                })?;
+                pipeline.set_state(PsInvocationState::Running);
+                std::mem::take(&mut pipeline.input)
+            };
 
-            result.push(AcceptResponsResult::ReceiveResponse {
-                desired_streams: vec![DesiredStream::stdout_for_command(pipeline_id)],
-            });
+            let desired_streams = vec![DesiredStream::stdout_for_command(pipeline_id)];
+            if input.is_empty() {
+                result.push(AcceptResponsResult::ReceiveResponse { desired_streams });
+            } else {
+                // Feed the input, then receive the command's output.
+                let send_xml = self.send_pipeline_input(pipeline_id, &input)?;
+                result.push(AcceptResponsResult::SendThenReceive {
+                    send_xml,
+                    desired_streams,
+                });
+            }
 
             result.push(AcceptResponsResult::PipelineCreated(PipelineHandle {
                 id: pipeline_id,

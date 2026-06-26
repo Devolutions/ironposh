@@ -19,9 +19,13 @@ pub struct PipelineCommand {
 }
 
 /// Represents a pipeline specification at the API boundary
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PipelineSpec {
     pub commands: Vec<PipelineCommand>,
+    /// Objects to feed to the pipeline as input. When non-empty the pipeline is
+    /// created with `NoInput=false` and these are sent as `PIPELINE_INPUT`
+    /// followed by `END_OF_PIPELINE_INPUT` once the command is created.
+    pub input: Vec<PsValue>,
 }
 
 impl PipelineCommand {
@@ -76,6 +80,8 @@ pub struct Pipeline {
     state: PsInvocationState,
     pub(crate) commands: Vec<PipelineCommand>,
     pub(crate) results: ExecutionResult,
+    /// Pending input objects to send once the command is created on the server.
+    pub(crate) input: Vec<PsValue>,
 }
 
 impl Pipeline {
@@ -84,7 +90,12 @@ impl Pipeline {
             state: PsInvocationState::NotStarted,
             commands: Vec::new(),
             results: ExecutionResult::default(),
+            input: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_input(&mut self, input: Vec<PsValue>) {
+        self.input = input;
     }
 
     pub(crate) fn add_information_record(&mut self, record: ironposh_psrp::InformationRecord) {

@@ -12,6 +12,7 @@ mod command_matrix;
 mod configuration_name;
 mod disconnect_reconnect;
 mod native_pty_matrix;
+mod pipeline_input;
 mod pty_cancel_then_next;
 mod pty_ctrl_c;
 mod pty_delayed_burst;
