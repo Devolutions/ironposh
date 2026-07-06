@@ -91,6 +91,11 @@ pub enum AcceptResponsResult {
         send_xml: String,
         desired_streams: Vec<DesiredStream>,
     },
+    /// Send several ordered Sends (e.g. chunked pipeline input), then receive.
+    SendChunksThenReceive {
+        send_chunks: Vec<String>,
+        desired_streams: Vec<DesiredStream>,
+    },
     PipelineCreated(PipelineHandle),
     PipelineFinished(PipelineHandle),
     HostCall(HostCall),
@@ -441,6 +446,7 @@ impl RunspacePool {
             &self.connection,
             None, // No command ID for runspace pool
             &arguments,
+            None,
         )?;
 
         tracing::trace!(stage = "wsman_send_request_built");

@@ -131,10 +131,7 @@ impl RunspacePool {
 
         // Encode fragments as base64
         tracing::trace!(stage = "base64_encode");
-        let arguments = fragmented
-            .into_iter()
-            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes[..]))
-            .collect::<Vec<_>>();
+        let arguments = encode_fragments(fragmented);
         tracing::trace!(
             argument_count = arguments.len(),
             first_len = arguments.first().map(String::len),
@@ -145,7 +142,7 @@ impl RunspacePool {
         tracing::trace!(stage = "wsman_send_request");
         let request =
             self.shell
-                .send_data_request(&self.connection, Some(command_id), &arguments)?;
+                .send_data_request(&self.connection, Some(command_id), &arguments, None)?;
         tracing::trace!(stage = "wsman_send_request_built");
 
         let element: ironposh_xml::builder::Element<'_> = request.into();
@@ -173,15 +170,12 @@ impl RunspacePool {
         tracing::trace!(fragment_count = fragmented.len(), stage = "fragmented");
 
         tracing::trace!(stage = "base64_encode");
-        let arguments = fragmented
-            .into_iter()
-            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes[..]))
-            .collect::<Vec<_>>();
+        let arguments = encode_fragments(fragmented);
 
         tracing::trace!(stage = "wsman_send_request");
         let request = self
             .shell
-            .send_data_request(&self.connection, None, &arguments)?;
+            .send_data_request(&self.connection, None, &arguments, None)?;
 
         let element: ironposh_xml::builder::Element<'_> = request.into();
         let xml = element.to_xml_string()?;
@@ -263,36 +257,83 @@ impl RunspacePool {
         self.invoke_pipeline_request(&handle)
     }
 
-    /// Send pending pipeline input to a created command: one `PIPELINE_INPUT`
-    /// per object followed by `END_OF_PIPELINE_INPUT`. Returns the WS-Man Send
-    /// request XML (all fragments ride one Send as separate `<rsp:Stream>`s).
-    ///
-    /// FIXME: all input rides a single Send, so very large input can exceed
-    /// `MaxEnvelopeSize`; chunk across ordered Sends (EOF in the last) as a follow-up.
+    /// Build the WS-Man Send request(s) that feed pending pipeline input to a
+    /// created command: one `PIPELINE_INPUT` per object then `END_OF_PIPELINE_INPUT`,
+    /// split across as many ordered Sends as needed so no single Send envelope
+    /// exceeds `MaxEnvelopeSize` (the end-of-input marker rides the last Send).
     pub(crate) fn send_pipeline_input(
         &mut self,
         command_id: Uuid,
         input: &[ironposh_psrp::PsValue],
-    ) -> Result<String, PwshCoreError> {
+    ) -> Result<Vec<String>, PwshCoreError> {
         use ironposh_psrp::{EndOfPipelineInput, PipelineInput};
 
+        // Each WS-Man Send carries ONE `<rsp:Stream>` whose base64 text must fit the
+        // envelope, so the budget is on the RAW fragment bytes that compose that stream
+        // (base64 inflates by 4/3). `ENVELOPE_OVERHEAD` reserves room for the SOAP markup.
+        const ENVELOPE_OVERHEAD: usize = 8 * 1024;
+        let payload_budget = (self.connection.max_envelope_size() as usize)
+            .saturating_sub(ENVELOPE_OVERHEAD)
+            .saturating_mul(3)
+            / 4;
+        let payload_budget = payload_budget.max(1);
+
         let rpid = self.id;
-        let mut arguments = Vec::new();
+        let mut raw_fragments: Vec<Vec<u8>> = Vec::new();
         for value in input {
             let msg = PipelineInput::new(value.clone());
-            let fragments = self
-                .fragmenter
-                .fragment(&msg, rpid, Some(command_id), None)?;
-            arguments.extend(encode_fragments(fragments));
+            raw_fragments.extend(
+                self.fragmenter
+                    .fragment(&msg, rpid, Some(command_id), None)?,
+            );
         }
-        let fragments =
-            self.fragmenter
-                .fragment(&EndOfPipelineInput, rpid, Some(command_id), None)?;
-        arguments.extend(encode_fragments(fragments));
+        raw_fragments.extend(self.fragmenter.fragment(
+            &EndOfPipelineInput,
+            rpid,
+            Some(command_id),
+            None,
+        )?);
 
-        let request =
-            self.shell
-                .send_data_request(&self.connection, Some(command_id), &arguments)?;
+        // Pack consecutive fragments into blobs no larger than the budget; each blob
+        // becomes one Send carrying a single concatenated, base64-encoded `<rsp:Stream>`.
+        // The provider host rejects a Send with many separate streams, so the fragments
+        // for one Send must be concatenated into one stream — not one stream per fragment.
+        let mut sends = Vec::new();
+        let mut blob: Vec<u8> = Vec::new();
+        for frag in raw_fragments {
+            if !blob.is_empty() && blob.len() + frag.len() > payload_budget {
+                sends.push(self.build_input_send(command_id, &blob)?);
+                blob.clear();
+            }
+            blob.extend_from_slice(&frag);
+        }
+        if !blob.is_empty() {
+            sends.push(self.build_input_send(command_id, &blob)?);
+        }
+        info!(
+            chunk_count = sends.len(),
+            object_count = input.len(),
+            payload_budget,
+            "pipeline input packed into MaxEnvelopeSize-bounded Sends"
+        );
+        Ok(sends)
+    }
+
+    /// Build one WS-Man Send carrying a single `<rsp:Stream>` whose payload is the
+    /// base64 of `blob` (a concatenation of one or more complete PSRP fragments).
+    fn build_input_send(&self, command_id: Uuid, blob: &[u8]) -> Result<String, PwshCoreError> {
+        // Serial mode tunes the default OperationTimeout very low (~250 ms) for snappy
+        // Receive heartbeats, but a large input Send needs time to be read and processed;
+        // the server acks as soon as it is done, so a generous timeout never blocks on
+        // success. Without this, a near-envelope-sized Send faults with WSMan `TimedOut`.
+        const INPUT_SEND_TIMEOUT_SECS: f64 = 60.0;
+        let stream = base64::engine::general_purpose::STANDARD.encode(blob);
+        let request = self.shell.send_data_request(
+            &self.connection,
+            Some(command_id),
+            std::slice::from_ref(&stream),
+            Some(INPUT_SEND_TIMEOUT_SECS),
+        )?;
         let element: ironposh_xml::builder::Element<'_> = request.into();
         Ok(element.to_xml_string()?)
     }

@@ -191,9 +191,13 @@ impl RunspacePool {
                 e
             })?;
 
-            let already_scheduled_receive = handle_results
-                .iter()
-                .any(|r| matches!(r, AcceptResponsResult::SendThenReceive { .. }));
+            let already_scheduled_receive = handle_results.iter().any(|r| {
+                matches!(
+                    r,
+                    AcceptResponsResult::SendThenReceive { .. }
+                        | AcceptResponsResult::SendChunksThenReceive { .. }
+                )
+            });
 
             debug!(
                 target: "pwsh",
@@ -271,9 +275,9 @@ impl RunspacePool {
             if input.is_empty() {
                 result.push(AcceptResponsResult::ReceiveResponse { desired_streams });
             } else {
-                let send_xml = self.send_pipeline_input(pipeline_id, &input)?;
-                result.push(AcceptResponsResult::SendThenReceive {
-                    send_xml,
+                let send_chunks = self.send_pipeline_input(pipeline_id, &input)?;
+                result.push(AcceptResponsResult::SendChunksThenReceive {
+                    send_chunks,
                     desired_streams,
                 });
             }

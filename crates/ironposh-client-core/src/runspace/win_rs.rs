@@ -394,6 +394,7 @@ impl WinRunspace {
         connection: &'a WsMan,
         command_id: Option<uuid::Uuid>,
         data: &'a [String],
+        operation_timeout_secs: Option<f64>,
     ) -> Result<impl Into<Element<'a>>, crate::PwshCoreError> {
         use ironposh_winrm::{
             cores::{Namespace, StreamTag, Tag},
@@ -426,7 +427,7 @@ impl WinRunspace {
                 .with_declaration(Namespace::WsmanShell)
         };
 
-        let request = connection.invoke(
+        let request = connection.invoke_with_operation_timeout(
             &WsAction::Send,
             Some(self.resource_uri.as_ref()),
             SoapBody::builder().send(send_tag).build(),
@@ -435,6 +436,7 @@ impl WinRunspace {
                     .add_option("WSMAN_CMDSHELL_OPTION_KEEPALIVE", true.to_string()),
             ),
             self.selector_set.clone().into(),
+            operation_timeout_secs,
         );
 
         Ok(request)

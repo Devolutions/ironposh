@@ -183,6 +183,17 @@ pub struct ActiveSession {
     /// reconnect returns the pool to Opened — so a late stale response cannot kill the
     /// session.
     retired_conn_ids: std::collections::HashSet<ConnectionId>,
+    /// Pipeline-input Sends awaiting transmission. Single-connection (serial) mode
+    /// keeps one request in flight, so multi-`Send` input is fed one chunk at a time:
+    /// each chunk's `200` ack drives the next, and the final chunk carries the Receive.
+    pending_input: Option<PendingInput>,
+}
+
+/// Pipeline-input Send chunks not yet transmitted (see [`ActiveSession::pending_input`]).
+#[derive(Debug)]
+struct PendingInput {
+    chunks: std::collections::VecDeque<String>,
+    desired_streams: Vec<DesiredStream>,
 }
 
 impl ActiveSession {
@@ -195,6 +206,31 @@ impl ActiveSession {
             reconnect_conn_id: None,
             outstanding_receive_conns: std::collections::HashSet::new(),
             retired_conn_ids: std::collections::HashSet::new(),
+            pending_input: None,
+        }
+    }
+
+    /// Transmit the next pending pipeline-input chunk on the single connection.
+    /// Intermediate chunks go out as plain Sends (`SendBack`); the final chunk
+    /// rides a `SendAndThenReceive` that also issues the command-output Receive.
+    fn drive_pending_input(&mut self) -> Result<Option<ActiveSessionOutput>, PwshCoreError> {
+        let Some(pending) = self.pending_input.as_mut() else {
+            return Ok(None);
+        };
+        let Some(chunk) = pending.chunks.pop_front() else {
+            self.pending_input = None;
+            return Ok(None);
+        };
+        let ts = self.connection_pool.send(&chunk)?;
+        if pending.chunks.is_empty() {
+            let desired_streams = std::mem::take(&mut pending.desired_streams);
+            self.pending_input = None;
+            Ok(Some(ActiveSessionOutput::SendAndThenReceive {
+                send_request: ts,
+                then_receive_streams: desired_streams,
+            }))
+        } else {
+            Ok(Some(ActiveSessionOutput::SendBack(vec![ts])))
         }
     }
 
@@ -528,6 +564,10 @@ impl ActiveSession {
 
         // 4) Translate PSRP results to outputs
         let mut outs = Vec::new();
+        // Set when this response itself launched the first pipeline-input chunk, so the
+        // post-loop hook does not also send the second chunk (which would put two Sends
+        // in flight on the single connection).
+        let mut initiated_input_this_call = false;
         for (idx, res_accepted) in results.into_iter().enumerate() {
             info!(index = idx, "processing PSRP result");
             match res_accepted {
@@ -549,6 +589,26 @@ impl ActiveSession {
                         send_request: ts_send,
                         then_receive_streams: desired_streams,
                     });
+                }
+                AcceptResponsResult::SendChunksThenReceive {
+                    send_chunks,
+                    desired_streams,
+                } => {
+                    info!(
+                        chunk_count = send_chunks.len(),
+                        "queued chunked send-then-receive"
+                    );
+                    // Single-connection mode allows only one in-flight request, so the
+                    // chunks are sent one at a time: each ack drives the next via the
+                    // post-loop hook below. Only the first chunk is launched here.
+                    self.pending_input = Some(PendingInput {
+                        chunks: send_chunks.into(),
+                        desired_streams,
+                    });
+                    initiated_input_this_call = true;
+                    if let Some(out) = self.drive_pending_input()? {
+                        outs.push(out);
+                    }
                 }
                 AcceptResponsResult::PipelineCreated(pipeline) => {
                     outs.push(ActiveSessionOutput::UserEvent(UserEvent::PipelineCreated {
@@ -589,6 +649,13 @@ impl ActiveSession {
                     }));
                 }
             }
+        }
+
+        // A Send-ack for a pipeline-input chunk carries no PSRP payload; advance to the
+        // next chunk now that the connection is idle again (serial mode sends them one at
+        // a time). Skipped when this same response just launched the first chunk.
+        if !initiated_input_this_call && let Some(out) = self.drive_pending_input()? {
+            outs.push(out);
         }
 
         outs.sort();
