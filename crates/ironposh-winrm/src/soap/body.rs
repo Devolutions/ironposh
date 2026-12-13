@@ -3,8 +3,8 @@ use ironposh_macros::{FromXml, SimpleTagValue};
 use crate::tag;
 use crate::{
     cores::{
-        CommandResponse, Create, Delete, DisconnectResponse, Enumerate, Get, Identify, Put,
-        Reconnect, ReconnectResponse, Signal, SignalResponse,
+        CommandResponse, Create, Delete, DisconnectResponse, Get, Identify, Put, Reconnect,
+        ReconnectResponse, Signal, SignalResponse,
     },
     rsp::{
         commandline::CommandLine,
@@ -15,7 +15,9 @@ use crate::{
         shell_value::Shell,
     },
     soap::fault::Fault,
-    ws_management::body::ResourceCreated,
+    ws_management::body::{
+        Enumerate, EnumerateResponse, Pull, PullResponse, Release, ResourceCreated,
+    },
 };
 
 tag!(Body = SoapBody<'a> => SoapEnvelope2003);
@@ -35,6 +37,14 @@ pub struct SoapBody<'a> {
     pub delete: Option<Delete<'a>>,
     #[builder(default, setter(into, strip_option))]
     pub enumerate: Option<Enumerate<'a>>,
+    #[builder(default, setter(into, strip_option))]
+    pub enumerate_response: Option<EnumerateResponse<'a>>,
+    #[builder(default, setter(into, strip_option))]
+    pub pull: Option<Pull<'a>>,
+    #[builder(default, setter(into, strip_option))]
+    pub pull_response: Option<PullResponse<'a>>,
+    #[builder(default, setter(into, strip_option))]
+    pub release: Option<Release<'a>>,
 
     /// WS-Transfer operations
     #[builder(default, setter(into, strip_option))]

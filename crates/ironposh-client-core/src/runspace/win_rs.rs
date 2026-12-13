@@ -241,6 +241,18 @@ impl WinRunspace {
         )
     }
 
+    /// Build a WS-Transfer Delete request to tear down this shell (MS-WSMV 3.1.4.4).
+    pub(crate) fn fire_delete<'a>(&'a self, ws_man: &'a WsMan) -> impl Into<Element<'a>> {
+        ws_man.invoke_with_operation_timeout(
+            &WsAction::Delete,
+            Some(&self.resource_uri),
+            SoapBody::builder().build(),
+            None,
+            self.selector_set.clone().into(),
+            Some(5.0),
+        )
+    }
+
     #[instrument(skip_all)]
     pub(crate) fn accept_receive_response(
         soap_envelope: &SoapEnvelope<'_>,
@@ -388,13 +400,15 @@ impl WinRunspace {
         )
     }
 
-    /// Send data to the shell stdin (for host responses)
-    /// Each string in data is a base64-encoded PSRP fragment that should be sent
-    /// in its own <rsp:Stream> element to respect WinRM envelope size limits
+    /// Send data to a shell or command input stream (`stdin` or `pr`).
+    ///
+    /// Per MS-WSMV §2.2.4.37 and MS-PSRP §3.1.5.3.5, `CommandId` is placed on
+    /// each `<rsp:Stream>` element (not on `<rsp:Send>`).
     pub fn send_data_request<'a>(
         &'a self,
         connection: &'a WsMan,
         command_id: Option<uuid::Uuid>,
+        stream_name: &'a str,
         data: &'a [String],
     ) -> Result<impl Into<Element<'a>>, crate::PwshCoreError> {
         use ironposh_winrm::{
@@ -403,30 +417,24 @@ impl WinRunspace {
             soap::body::SoapBody,
         };
 
-        // Create a Stream tag for each fragment
-        // Each fragment is a base64-encoded PSRP fragment that goes in its own <rsp:Stream> element
         let streams: Vec<Tag<Text, StreamTag>> = data
             .iter()
             .map(|fragment| {
-                Tag::from_name(StreamTag)
+                let mut stream = Tag::from_name(StreamTag)
                     .with_value(Text::from(fragment.as_str()))
-                    .with_attribute(Attribute::Name("stdin".into()))
+                    .with_attribute(Attribute::Name(stream_name.into()));
+                if let Some(cmd_id) = command_id {
+                    stream = stream.with_attribute(Attribute::CommandId(cmd_id));
+                }
+                stream
             })
             .collect();
 
         let send_value = SendValue::builder().streams(streams).build();
 
-        // Add send tag with SendValue containing multiple streams
-        let send_tag = if let Some(cmd_id) = command_id {
-            Tag::from_name(SendTag)
-                .with_value(send_value)
-                .with_attribute(Attribute::CommandId(cmd_id))
-                .with_declaration(Namespace::WsmanShell)
-        } else {
-            Tag::from_name(SendTag)
-                .with_value(send_value)
-                .with_declaration(Namespace::WsmanShell)
-        };
+        let send_tag = Tag::from_name(SendTag)
+            .with_value(send_value)
+            .with_declaration(Namespace::WsmanShell);
 
         let request = connection.invoke(
             &WsAction::Send,

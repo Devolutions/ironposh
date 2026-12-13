@@ -60,7 +60,7 @@ pub fn serialize_http_request(request: &HttpRequest) -> Result<Vec<u8>> {
                 buffer.extend_from_slice(text.as_bytes());
                 return Ok(buffer);
             }
-            HttpBody::Encrypted(bytes) => {
+            HttpBody::Encrypted(bytes) | HttpBody::MultiEncrypted(bytes) => {
                 let content_length = format!("Content-Length: {}\r\n", bytes.len());
                 buffer.extend_from_slice(content_length.as_bytes());
                 buffer.extend_from_slice(b"\r\n");
@@ -149,10 +149,9 @@ pub fn deserialize_http_response(bytes: &[u8]) -> Result<HttpResponse> {
 
     // Determine if we should treat as encrypted based on content-type
     let body = if let Some(ct) = &content_type {
-        if ct.contains("application/soap+xml")
-            || ct.contains("application/octet-stream")
-            || ct.contains("multipart/encrypted")
-        {
+        if HttpBody::is_encrypted_content_type(ct) {
+            HttpBody::Encrypted(body_bytes.to_vec())
+        } else if ct.contains("application/soap+xml") || ct.contains("application/octet-stream") {
             // Could be encrypted SOAP - check if it's valid UTF-8
             std::str::from_utf8(body_bytes).map_or_else(
                 |_| HttpBody::Encrypted(body_bytes.to_vec()),

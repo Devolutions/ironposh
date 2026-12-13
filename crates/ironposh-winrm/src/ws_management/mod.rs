@@ -49,6 +49,7 @@ impl WsMan {
 pub enum WsAction {
     Create,
     Delete,
+    DeleteResponse,
     Get,
     Put,
     Command,
@@ -62,6 +63,12 @@ pub enum WsAction {
     Reconnect,
     ReconnectResponse,
     Connect,
+    Enumerate,
+    EnumerateResponse,
+    Pull,
+    PullResponse,
+    Release,
+    ReleaseResponse,
 }
 
 impl WsAction {
@@ -69,6 +76,7 @@ impl WsAction {
         match self {
             Self::Create => "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create",
             Self::Delete => "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete",
+            Self::DeleteResponse => "http://schemas.xmlsoap.org/ws/2004/09/transfer/DeleteResponse",
             Self::Get => "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get",
             Self::Put => "http://schemas.xmlsoap.org/ws/2004/09/transfer/Put",
             Self::Command => "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Command",
@@ -90,6 +98,16 @@ impl WsAction {
                 "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/ReconnectResponse"
             }
             Self::Connect => "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Connect",
+            Self::Enumerate => "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Enumerate",
+            Self::EnumerateResponse => {
+                "http://schemas.xmlsoap.org/ws/2004/09/enumeration/EnumerateResponse"
+            }
+            Self::Pull => "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Pull",
+            Self::PullResponse => "http://schemas.xmlsoap.org/ws/2004/09/enumeration/PullResponse",
+            Self::Release => "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Release",
+            Self::ReleaseResponse => {
+                "http://schemas.xmlsoap.org/ws/2004/09/enumeration/ReleaseResponse"
+            }
         }
     }
 }
@@ -174,6 +192,9 @@ impl WsMan {
 
         // TODO: I don't like this design; it's a bit problematic, but I guess I will live with it right now.
         let add_rsp_declaration = resource_body.command_line.is_some();
+        let add_enum_declaration = resource_body.enumerate.is_some()
+            || resource_body.pull.is_some()
+            || resource_body.release.is_some();
 
         // Create the complete SOAP envelope
         let envelope = SoapEnvelope::builder()
@@ -191,6 +212,9 @@ impl WsMan {
 
         if add_rsp_declaration {
             soap = soap.with_declaration(Namespace::WsmanShell);
+        }
+        if add_enum_declaration {
+            soap = soap.with_declaration(Namespace::WsEnumeration2004);
         }
 
         soap

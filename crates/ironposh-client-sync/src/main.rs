@@ -137,8 +137,13 @@ fn run_event_loop(
     ui_tx: &mpsc::Sender<UIInputEvent>,
 ) -> anyhow::Result<()> {
     'main: loop {
-        // Use select! equivalent for synchronous channels
-        let next_step = select_sync(network_response_rx, user_request_rx)?;
+        // Use select! equivalent for synchronous channels; while Closing, keep
+        // waiting on network responses even after the UI thread has exited.
+        let closing = active_session.runspace_pool_state()
+            == ironposh_client_core::runspace_pool::RunspacePoolState::Closing;
+        let Some(next_step) = select_sync(network_response_rx, user_request_rx, closing)? else {
+            break 'main Ok(());
+        };
 
         info!(next_step = %next_step, "processing step");
 
@@ -303,7 +308,7 @@ fn run_event_loop(
                         }
                     };
 
-                    active_session
+                    let host_out = active_session
                         .accept_client_operation(
                             ironposh_client_core::connector::UserOperation::SubmitHostResponse {
                                 call_id,
@@ -312,38 +317,100 @@ fn run_event_loop(
                             },
                         )
                         .context("Failed to send host call response to active session")?;
+                    match host_out {
+                        ActiveSessionOutput::SendBack(reqs) => {
+                            for req in reqs {
+                                network_request_tx
+                                    .send(req)
+                                    .context("Failed to send host response HTTP request")?;
+                            }
+                        }
+                        ActiveSessionOutput::SendAndThenReceive {
+                            send_request,
+                            then_receive_streams,
+                        } => {
+                            network_request_tx
+                                .send(send_request)
+                                .context("Failed to send host response HTTP request")?;
+                            let recv = active_session
+                                .fire_receive(then_receive_streams, None)
+                                .context("Failed to build receive after host response")?;
+                            network_request_tx
+                                .send(recv)
+                                .context("Failed to send receive request")?;
+                        }
+                        ActiveSessionOutput::PendingReceive { desired_streams } => {
+                            let recv = active_session
+                                .fire_receive(desired_streams, None)
+                                .context("Failed to build deferred receive")?;
+                            network_request_tx
+                                .send(recv)
+                                .context("Failed to send deferred receive")?;
+                        }
+                        _ => {}
+                    }
                 }
                 ActiveSessionOutput::OperationSuccess => {
                     info!(target: "session", "operation completed successfully");
+                }
+                ActiveSessionOutput::RunspaceAvailability(avail) => {
+                    info!(target: "session", ?avail, "received RunspaceAvailability");
+                }
+                ActiveSessionOutput::PoolControlRejected { call_id, reason } => {
+                    warn!(target: "session", call_id, %reason, "pool control request rejected");
+                }
+                ActiveSessionOutput::PsrpUserEvent(ev) => {
+                    info!(target: "session", ?ev, "received PSRP UserEvent");
+                }
+                ActiveSessionOutput::SessionClosed { error } => {
+                    if let Some(err) = error {
+                        warn!(target: "session", %err, "remote shell closed with error");
+                    } else {
+                        info!(target: "session", "remote shell closed");
+                    }
+                    break 'main Ok(());
                 }
             }
         }
     }
 }
 
-/// Synchronous select equivalent for two receivers
+/// Synchronous select equivalent for two receivers.
+/// When `wait_for_network_only` is true (during graceful `Closing`), a disconnected
+/// `user_rx` is ignored so the loop can wait up to a bounded timeout for `DeleteResponse`.
 fn select_sync(
     network_rx: &mpsc::Receiver<HttpResponseTargeted>,
     user_rx: &mpsc::Receiver<ironposh_client_core::connector::UserOperation>,
-) -> anyhow::Result<NextStep> {
+    wait_for_network_only: bool,
+) -> anyhow::Result<Option<NextStep>> {
     use std::sync::mpsc::TryRecvError;
 
+    let close_deadline = wait_for_network_only
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+    let mut user_disconnected = false;
+
     loop {
-        // Try to receive from network first
         match network_rx.try_recv() {
-            Ok(response) => return Ok(NextStep::NetworkResponse(response)),
+            Ok(response) => return Ok(Some(NextStep::NetworkResponse(response))),
             Err(TryRecvError::Empty) => {
-                // Try user channel
-                match user_rx.try_recv() {
-                    Ok(request) => return Ok(NextStep::UserRequest(Box::new(request))),
-                    Err(TryRecvError::Empty) => {
-                        // Both channels empty, wait a bit and try again
-                        thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        return Err(anyhow::anyhow!("User request channel disconnected"));
+                if !user_disconnected {
+                    match user_rx.try_recv() {
+                        Ok(request) => return Ok(Some(NextStep::UserRequest(Box::new(request)))),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            if wait_for_network_only {
+                                user_disconnected = true;
+                            } else {
+                                return Ok(None);
+                            }
+                        }
                     }
                 }
+                if close_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    warn!("timed out waiting for WS-Man DeleteResponse in sync client");
+                    return Ok(None);
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(TryRecvError::Disconnected) => {
                 return Err(anyhow::anyhow!("Network response channel disconnected"));

@@ -154,7 +154,17 @@ impl WasmPowerShellRunner {
 
     #[wasm_bindgen]
     pub fn close(&mut self) -> Result<(), WasmError> {
-        self.client = None;
+        if let Some(client) = self.client.take() {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut inner = client.clone_inner();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = inner.close().await;
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            drop(client);
+        }
         Ok(())
     }
 }

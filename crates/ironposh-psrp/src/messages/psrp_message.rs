@@ -14,10 +14,12 @@
 
 use crate::ps_value::PsValue;
 use crate::{
-    ApplicationPrivateData, EncryptedSessionKey, ErrorRecord, InformationRecord, MessageType,
-    PipelineHostCall, PipelineOutput, PipelineStateMessage, PowerShellRemotingError,
-    PowerShellRemotingMessage, ProgressRecord, PublicKeyRequest, RunspacePoolHostCall,
-    RunspacePoolInitData, RunspacePoolStateMessage, SessionCapability,
+    ApplicationPrivateData, EncryptedSessionKey, ErrorRecord, GetAvailableRunspaces,
+    GetCommandMetadata, InformationRecord, MessageType, PipelineHostCall, PipelineOutput,
+    PipelineStateMessage, PowerShellRemotingError, PowerShellRemotingMessage, ProgressRecord,
+    PsrpUserEvent, PublicKeyRequest, ResetRunspaceState, RunspaceAvailability,
+    RunspacePoolHostCall, RunspacePoolInitData, RunspacePoolStateMessage, SessionCapability,
+    SetMaxRunspaces, SetMinRunspaces,
 };
 
 /// A wire message parsed into its typed payload.
@@ -33,6 +35,13 @@ pub enum PsrpMessage {
     RunspacePoolState(RunspacePoolStateMessage),
     RunspacePoolInitData(RunspacePoolInitData),
     RunspacePoolHostCall(RunspacePoolHostCall),
+    SetMaxRunspaces(SetMaxRunspaces),
+    SetMinRunspaces(SetMinRunspaces),
+    RunspaceAvailability(RunspaceAvailability),
+    GetAvailableRunspaces(GetAvailableRunspaces),
+    ResetRunspaceState(ResetRunspaceState),
+    UserEvent(Box<PsrpUserEvent>),
+    GetCommandMetadata(GetCommandMetadata),
     // Boxed: these records are large relative to the other variants.
     ProgressRecord(Box<ProgressRecord>),
     InformationRecord(Box<InformationRecord>),
@@ -88,6 +97,27 @@ impl PsrpMessage {
             MessageType::RunspacepoolHostCall => {
                 Self::RunspacePoolHostCall(Self::expect_object(value)?.try_into()?)
             }
+            MessageType::SetMaxRunspaces => {
+                Self::SetMaxRunspaces(Self::expect_object(value)?.try_into()?)
+            }
+            MessageType::SetMinRunspaces => {
+                Self::SetMinRunspaces(Self::expect_object(value)?.try_into()?)
+            }
+            MessageType::RunspaceAvailability => {
+                Self::RunspaceAvailability(Self::expect_object(value)?.try_into()?)
+            }
+            MessageType::GetAvailableRunspaces => {
+                Self::GetAvailableRunspaces(Self::expect_object(value)?.try_into()?)
+            }
+            MessageType::ResetRunspaceState => {
+                Self::ResetRunspaceState(Self::expect_object(value)?.try_into()?)
+            }
+            MessageType::UserEvent => {
+                Self::UserEvent(Box::new(Self::expect_object(value)?.try_into()?))
+            }
+            MessageType::GetCommandMetadata => {
+                Self::GetCommandMetadata(Self::expect_object(value)?.try_into()?)
+            }
             MessageType::ProgressRecord => {
                 Self::ProgressRecord(Box::new(Self::expect_object(value)?.try_into()?))
             }
@@ -123,6 +153,13 @@ impl PsrpMessage {
             Self::RunspacePoolState(_) => MessageType::RunspacepoolState,
             Self::RunspacePoolInitData(_) => MessageType::RunspacepoolInitData,
             Self::RunspacePoolHostCall(_) => MessageType::RunspacepoolHostCall,
+            Self::SetMaxRunspaces(_) => MessageType::SetMaxRunspaces,
+            Self::SetMinRunspaces(_) => MessageType::SetMinRunspaces,
+            Self::RunspaceAvailability(_) => MessageType::RunspaceAvailability,
+            Self::GetAvailableRunspaces(_) => MessageType::GetAvailableRunspaces,
+            Self::ResetRunspaceState(_) => MessageType::ResetRunspaceState,
+            Self::UserEvent(_) => MessageType::UserEvent,
+            Self::GetCommandMetadata(_) => MessageType::GetCommandMetadata,
             Self::ProgressRecord(_) => MessageType::ProgressRecord,
             Self::InformationRecord(_) => MessageType::InformationRecord,
             Self::PipelineState(_) => MessageType::PipelineState,

@@ -42,6 +42,7 @@ pub(in crate::session_serial) use diag;
 /// **Core invariant:** At most one HTTP request is in flight at any time.
 /// All protocol decisions (promotion priority, HostCall blocking, speculative
 /// vs demanded Receives) are handled by [`SessionCore`].
+#[expect(clippy::too_many_arguments)]
 #[instrument(skip_all)]
 pub async fn start_serial_session_loop(
     first_receive: TrySend,
@@ -51,20 +52,59 @@ pub async fn start_serial_session_loop(
     mut user_output_tx: mpsc::Sender<UserEvent>,
     host_call_tx: mpsc::UnboundedSender<HostCall>,
     mut host_resp_rx: mpsc::UnboundedReceiver<HostResponse>,
+    lifecycle_tx: mpsc::UnboundedSender<crate::PoolLifecycleEvent>,
+    session_event_tx: mpsc::UnboundedSender<crate::SessionEvent>,
+    availability_waiters: crate::connection::AvailabilityWaiters,
+    close_acks: crate::connection::CloseAcks,
 ) -> anyhow::Result<()> {
     let mut core = SessionCore::new(first_receive, active_session);
+    let mut pool_state = core.runspace_pool_state();
 
     info!("Starting serial session loop (flat event loop, single-connection mode)");
     diag!("DIAG serial loop: started (flat event loop)");
 
     loop {
         // Dispatch accumulated effects from the previous iteration.
-        dispatch_effects(&mut core, &mut user_output_tx, &host_call_tx).await?;
+        dispatch_effects(
+            &mut core,
+            &mut user_output_tx,
+            &host_call_tx,
+            &session_event_tx,
+            &availability_waiters,
+        )
+        .await?;
+        if core.is_closed() {
+            info!(target: "serial", "remote shell closed; exiting serial session loop");
+            let outcome = core.take_close_error().map_or(Ok(()), Err);
+            for tx in close_acks.lock().await.drain(..) {
+                let _ = tx.send(outcome.clone());
+            }
+            return Ok(());
+        }
 
         // Process one buffered user op if connection is idle.
         core.process_one_buffered_op()?;
+        crate::session::emit_pool_lifecycle_transition_parts(
+            &mut pool_state,
+            core.runspace_pool_state(),
+            core.shell_id(),
+            &lifecycle_tx,
+        );
+        if core.is_closed() {
+            info!(target: "serial", "remote shell already closed; exiting serial session loop");
+            let outcome = core.take_close_error().map_or(Ok(()), Err);
+            for tx in close_acks.lock().await.drain(..) {
+                let _ = tx.send(outcome.clone());
+            }
+            return Ok(());
+        }
 
-        if let Some(req) = core.promote_next_request()? {
+        let has_pending_pool_waiters = !availability_waiters
+            .lock()
+            .expect("availability_waiters poisoned")
+            .is_empty();
+
+        if let Some(req) = core.promote_next_request_with_pool_poll(has_pending_pool_waiters)? {
             let conn_id = req.get_connection_id();
             let was_receive = core.is_in_flight_receive();
             // HTTP in-flight: send request and buffer incoming ops until response.
@@ -78,36 +118,93 @@ pub async fn start_serial_session_loop(
             )
             .await
             {
-                Ok(resp) => core.accept_response(resp)?,
+                Ok(resp) => {
+                    core.accept_response(resp)?;
+                    crate::session::emit_pool_lifecycle_transition_parts(
+                        &mut pool_state,
+                        core.runspace_pool_state(),
+                        core.shell_id(),
+                        &lifecycle_tx,
+                    );
+                }
                 Err(e) => {
                     // A Receive is an idempotent long-poll: tolerate a transient
                     // transport drop and re-arm. A Send's server-side effect is
-                    // unknown, so it stays fatal.
-                    if !was_receive {
-                        return Err(e);
+                    // unknown, so it stays fatal — unless it was Close/Disconnect/Reconnect.
+                    if was_receive {
+                        warn!(
+                            target: "serial",
+                            conn_id = conn_id.inner(),
+                            error = %e,
+                            "transport error on in-flight Receive; attempting to tolerate"
+                        );
+                        core.tolerate_receive_transport_error(conn_id)?;
+                    } else {
+                        use ironposh_client_core::connector::active_session::TransportErrorDisposition;
+                        match core.handle_send_transport_error(conn_id)? {
+                            TransportErrorDisposition::CloseFailed => {
+                                warn!(
+                                    target: "serial",
+                                    conn_id = conn_id.inner(),
+                                    error = %e,
+                                    "transport error during shell close (Delete); exiting serial session loop"
+                                );
+                                let msg = format!("WS-Man Delete transport error: {e:#}");
+                                for tx in close_acks.lock().await.drain(..) {
+                                    let _ = tx.send(Err(msg.clone()));
+                                }
+                                return Ok(());
+                            }
+                            TransportErrorDisposition::DisconnectAborted
+                            | TransportErrorDisposition::ReconnectAborted => {
+                                warn!(
+                                    target: "serial",
+                                    conn_id = conn_id.inner(),
+                                    error = %e,
+                                    "transport error aborted disconnect/reconnect in serial mode"
+                                );
+                                crate::session::emit_pool_lifecycle_transition_parts(
+                                    &mut pool_state,
+                                    core.runspace_pool_state(),
+                                    core.shell_id(),
+                                    &lifecycle_tx,
+                                );
+                            }
+                            TransportErrorDisposition::Tolerated => {
+                                warn!(
+                                    target: "serial",
+                                    conn_id = conn_id.inner(),
+                                    error = %e,
+                                    "tolerating transport error on retired/dying connection"
+                                );
+                            }
+                            TransportErrorDisposition::Fatal => {
+                                return Err(e);
+                            }
+                        }
                     }
-                    warn!(
-                        target: "serial",
-                        conn_id = conn_id.inner(),
-                        error = %e,
-                        "transport error on in-flight Receive; attempting to tolerate"
-                    );
-                    core.tolerate_receive_transport_error(conn_id)?;
                 }
+            }
+
+            if core.is_closed() {
+                info!(target: "serial", "remote shell closed; exiting serial session loop");
+                let outcome = core.take_close_error().map_or(Ok(()), Err);
+                for tx in close_acks.lock().await.drain(..) {
+                    let _ = tx.send(outcome.clone());
+                }
+                return Ok(());
             }
 
             // Drain any user ops that arrived while HTTP was in flight.
             if drain_channel(&mut core, &mut user_input_rx) {
                 return Ok(()); // channel closed
             }
-        } else if core.has_pending_buffered_ops() {
+        } else if core.has_pending_buffered_ops() || core.has_pending_effects() {
             // A buffered op produced no promotable HTTP work this iteration
-            // (e.g. SubmitHostResponse), but more buffered ops remain. Loop
-            // again to process them instead of blocking on external events —
-            // otherwise a queued pipeline invoke (e.g. the prompt fetched right
-            // after a Ctrl+C kill) would stall until an unrelated wake-up,
-            // wedging the REPL.
-            trace!(target: "serial", "buffered ops pending; re-looping without idle wait");
+            // (e.g. SubmitHostResponse or PoolControlRejected while disconnected),
+            // or effects are waiting to be flushed to their channels. Loop again
+            // immediately instead of blocking in idle wait.
+            trace!(target: "serial", "buffered ops or effects pending; re-looping without idle wait");
         } else {
             // Idle — wait for user op or host response.
             trace!(target: "serial", "idle: no pending work, waiting for user input or host response");
@@ -134,6 +231,12 @@ pub async fn start_serial_session_loop(
                 op = user_input_rx.next() => {
                     if let Some(op) = op {
                         core.accept_user_op(op)?;
+                        crate::session::emit_pool_lifecycle_transition_parts(
+                            &mut pool_state,
+                            core.runspace_pool_state(),
+                            core.shell_id(),
+                            &lifecycle_tx,
+                        );
                     } else {
                         info!("User input channel closed (idle), ending serial session loop");
                         return Ok(());
@@ -319,17 +422,31 @@ fn drain_channel(
     }
 }
 
-/// Dispatch accumulated user events and host calls to their channels.
+/// Dispatch accumulated user events, host calls, and pool control responses.
 async fn dispatch_effects(
     core: &mut SessionCore,
     user_output_tx: &mut mpsc::Sender<UserEvent>,
     host_call_tx: &mpsc::UnboundedSender<HostCall>,
+    session_event_tx: &mpsc::UnboundedSender<crate::SessionEvent>,
+    availability_waiters: &crate::connection::AvailabilityWaiters,
 ) -> anyhow::Result<()> {
     for event in core.drain_user_events() {
         diag!("DIAG dispatch: UserEvent");
         if user_output_tx.send(event).await.is_err() {
             return Err(anyhow::anyhow!("User output channel disconnected"));
         }
+    }
+    for (call_id, outcome) in core.drain_availability_responses() {
+        let waiter = availability_waiters
+            .lock()
+            .expect("availability_waiters poisoned")
+            .remove(&call_id);
+        if let Some(tx) = waiter {
+            let _ = tx.send(outcome);
+        }
+    }
+    for ev in core.drain_psrp_user_events() {
+        let _ = session_event_tx.unbounded_send(crate::SessionEvent::PsrpUserEvent(Box::new(ev)));
     }
     while let Some(hc) = core.poll_host_call() {
         if host_call_tx.unbounded_send(hc).is_err() {

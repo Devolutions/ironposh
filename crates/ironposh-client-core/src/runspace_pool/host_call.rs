@@ -57,6 +57,34 @@ pub(super) fn pipeline_host_call_from(
     })
 }
 
+/// Parse a `RunspacePoolHostCall` `PsValue` into a [`HostCall`] scoped to the runspace pool.
+pub(super) fn runspace_pool_host_call_from(
+    ps_value: PsValue,
+    stream_name: &str,
+) -> Result<HostCall, PwshCoreError> {
+    let PsValue::Object(pool_host_call) = ps_value else {
+        return Err(PwshCoreError::InvalidResponse(
+            "Expected RunspacePoolHostCall as PsValue::Object".into(),
+        ));
+    };
+
+    let pool_host_call = ironposh_psrp::RunspacePoolHostCall::try_from(pool_host_call)?;
+
+    debug!(
+        ?pool_host_call,
+        stream_name = stream_name,
+        method = ?pool_host_call.method,
+        parameters = ?pool_host_call.parameters,
+        "Received RunspacePoolHostCall"
+    );
+
+    HostCall::try_from_runspace_pool(pool_host_call).map_err(|e| {
+        PwshCoreError::InvalidResponse(
+            format!("Failed to parse runspace pool host call: {e}").into(),
+        )
+    })
+}
+
 /// Classify whether a host call requires a PSRP session key to be established
 /// before it can be answered (because it transports secure-string data).
 pub(super) fn needs_session_key(host_call: &HostCall) -> bool {

@@ -374,10 +374,9 @@ fn parse_trailers(buf: &[u8], from: usize) -> Result<Option<Vec<(String, String)
 
 fn classify_body(body_bytes: &[u8], content_type: Option<&str>) -> Result<HttpBody, WasmError> {
     if let Some(ct) = content_type {
-        if ct.contains("application/soap+xml")
-            || ct.contains("application/octet-stream")
-            || ct.contains("multipart/encrypted")
-        {
+        if HttpBody::is_encrypted_content_type(ct) {
+            Ok(HttpBody::Encrypted(body_bytes.to_vec()))
+        } else if ct.contains("application/soap+xml") || ct.contains("application/octet-stream") {
             std::str::from_utf8(body_bytes).map_or_else(
                 |_| Ok(HttpBody::Encrypted(body_bytes.to_vec())),
                 |text| Ok(HttpBody::Text(text.to_string())),
@@ -413,4 +412,37 @@ fn split_on_semicolon(line: &[u8]) -> Option<(&[u8], &[u8])> {
     line.iter()
         .position(|&b| b == b';')
         .map(|i| (&line[..i], &line[i + 1..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_classifies_encrypted_and_multi_encrypted_even_for_ascii_payloads() {
+        for ct in [
+            r#"multipart/encrypted;protocol="application/HTTP-SPNEGO-session-encrypted";boundary="Encrypted Boundary""#,
+            r#"multipart/x-multi-encrypted;protocol="application/HTTP-SPNEGO-session-encrypted";boundary="Encrypted Boundary""#,
+        ] {
+            let body = b"--Encrypted Boundary\r\nContent-Type: application/octet-stream\r\nAAAA--Encrypted Boundary--\r\n";
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut bytes = raw.into_bytes();
+            bytes.extend_from_slice(body);
+
+            let mut decoder = HttpResponseDecoder::new(1024 * 1024);
+            let resp = decoder
+                .feed(&bytes)
+                .expect("decode response")
+                .expect("complete response");
+            assert_eq!(resp.status_code, 200);
+            assert!(
+                matches!(resp.body, HttpBody::Encrypted(ref b) if b == body),
+                "expected HttpBody::Encrypted for {ct}, got {:?}",
+                resp.body
+            );
+        }
+    }
 }

@@ -20,7 +20,7 @@ fn determine_body_type_from_headers(
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map_or_else(String::new, |(_, v)| v.to_lowercase());
 
-    if content_type.contains("multipart/encrypted") {
+    if HttpBody::is_encrypted_content_type(&content_type) {
         |body| {
             debug!("reading encrypted response as binary data");
             let mut bytes = Vec::new();
@@ -154,7 +154,9 @@ impl UreqHttpClient {
         let resp_res = if let Some(body) = &request.body {
             debug!(body_length = body.len(), "sending with body");
             match body {
-                HttpBody::Encrypted(bytes) => agent.run(builder.body(bytes.as_slice())?),
+                HttpBody::Encrypted(bytes) | HttpBody::MultiEncrypted(bytes) => {
+                    agent.run(builder.body(bytes.as_slice())?)
+                }
                 _ => agent.run(builder.body(body.as_str()?)?),
             }
         } else {

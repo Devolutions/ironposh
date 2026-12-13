@@ -80,7 +80,6 @@ tag!(Identify = Empty => DmtfWsmanSchema);
 tag!(Get = Text<'a> => DmtfWsmanSchema);
 tag!(Put = Text<'a> => DmtfWsmanSchema);
 tag!(Delete = Text<'a> => DmtfWsmanSchema);
-tag!(Enumerate = ReadOnlyUnParsed<'a> => DmtfWsmanSchema);
 tag!(ResourceURI = Text<'a> => DmtfWsmanSchema);
 tag!(OperationTimeout = Time => DmtfWsmanSchema);
 tag!(MaxEnvelopeSize = U32 => DmtfWsmanSchema);

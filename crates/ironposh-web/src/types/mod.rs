@@ -403,6 +403,10 @@ pub struct WasmWinRmConfig {
     /// Defaults to `Microsoft.PowerShell` when omitted.
     #[serde(default)]
     pub configuration_name: Option<String>,
+
+    /// Optional existing disconnected shell UUID to reattach via WS-Man Connect.
+    #[serde(default)]
+    pub connect_shell_id: Option<String>,
 }
 
 fn default_cols() -> u16 {
@@ -605,6 +609,22 @@ pub enum JsSessionEvent {
     ActiveSessionEnded,
     #[serde(rename = "error")]
     Error(String),
+    PsrpUserEvent {
+        event_identifier: i32,
+        source_identifier: String,
+    },
+    Disconnected {
+        shell_id: Option<String>,
+    },
+    Reconnected {
+        shell_id: Option<String>,
+    },
+    DisconnectFailed {
+        shell_id: Option<String>,
+    },
+    ReconnectFailed {
+        shell_id: Option<String>,
+    },
     Closed,
 }
 
@@ -643,8 +663,31 @@ impl From<SessionEvent> for JsSessionEvent {
             SessionEvent::ConnectionEstablished => Self::ConnectionEstablished,
             SessionEvent::ActiveSessionStarted => Self::ActiveSessionStarted,
             SessionEvent::ActiveSessionEnded => Self::ActiveSessionEnded,
+            SessionEvent::PsrpUserEvent(ev) => Self::PsrpUserEvent {
+                event_identifier: ev.event_identifier,
+                source_identifier: ev.source_identifier,
+            },
             SessionEvent::Error(e) => Self::Error(e),
             SessionEvent::Closed => Self::Closed,
+        }
+    }
+}
+
+impl From<ironposh_async::PoolLifecycleEvent> for JsSessionEvent {
+    fn from(event: ironposh_async::PoolLifecycleEvent) -> Self {
+        match event {
+            ironposh_async::PoolLifecycleEvent::Disconnected { shell_id } => {
+                Self::Disconnected { shell_id }
+            }
+            ironposh_async::PoolLifecycleEvent::Reconnected { shell_id } => {
+                Self::Reconnected { shell_id }
+            }
+            ironposh_async::PoolLifecycleEvent::DisconnectFailed { shell_id } => {
+                Self::DisconnectFailed { shell_id }
+            }
+            ironposh_async::PoolLifecycleEvent::ReconnectFailed { shell_id } => {
+                Self::ReconnectFailed { shell_id }
+            }
         }
     }
 }

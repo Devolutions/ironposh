@@ -22,12 +22,14 @@ use crate::{
 };
 
 pub use active_session::{ActiveSession, ActiveSessionOutput, UserOperation};
+pub use enumerate::{RemoteShellInfo, ShellEnumerator, ShellEnumeratorStep};
 pub mod active_session;
 pub mod auth_sequence;
 pub mod authenticator;
 pub mod config;
 pub mod connection_pool;
 pub mod encryption;
+pub mod enumerate;
 pub mod http;
 
 /// Internal scheme type for URL building

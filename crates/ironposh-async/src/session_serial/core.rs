@@ -19,7 +19,7 @@ use ironposh_client_core::connector::{
     connection_pool::{ConnectionId, TrySend},
 };
 use ironposh_client_core::host::{HostCall, HostCallScope};
-use ironposh_client_core::runspace_pool::DesiredStream;
+use ironposh_client_core::runspace_pool::{DesiredStream, RunspacePoolState};
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
@@ -56,6 +56,12 @@ struct Queues {
 
     /// User events accumulated during processing, to be drained by the event loop.
     user_events: Vec<UserEvent>,
+
+    /// Server `RunspaceAvailability` responses (or rejection errors) for waiter resolution.
+    availability_responses: Vec<(i64, Result<ironposh_psrp::RunspaceAvailability, String>)>,
+
+    /// Server `USER_EVENT` notifications accumulated for `SessionEvent` forwarding.
+    psrp_user_events: Vec<ironposh_psrp::PsrpUserEvent>,
 }
 
 impl Queues {
@@ -69,6 +75,8 @@ impl Queues {
             host_calls: VecDeque::new(),
             user_ops: VecDeque::new(),
             user_events: Vec::new(),
+            availability_responses: Vec::new(),
+            psrp_user_events: Vec::new(),
         }
     }
 }
@@ -121,6 +129,14 @@ pub(super) trait SessionBackend {
     fn handle_transport_error(&mut self, conn_id: ConnectionId) -> TransportErrorDisposition;
 
     fn active_desired_streams(&self) -> Vec<DesiredStream>;
+
+    fn runspace_pool_state(&self) -> RunspacePoolState;
+
+    fn shell_id(&self) -> Option<String>;
+
+    fn take_deferred_close(&mut self) -> Result<Option<ActiveSessionOutput>, PwshCoreError>;
+
+    fn has_pending_pool_work(&self) -> bool;
 }
 
 impl SessionBackend for ActiveSession {
@@ -153,14 +169,30 @@ impl SessionBackend for ActiveSession {
     fn active_desired_streams(&self) -> Vec<DesiredStream> {
         Self::active_desired_streams(self)
     }
+
+    fn runspace_pool_state(&self) -> RunspacePoolState {
+        Self::runspace_pool_state(self)
+    }
+
+    fn shell_id(&self) -> Option<String> {
+        Self::shell_id(self)
+    }
+
+    fn take_deferred_close(&mut self) -> Result<Option<ActiveSessionOutput>, PwshCoreError> {
+        Self::take_deferred_close(self)
+    }
+
+    fn has_pending_pool_work(&self) -> bool {
+        Self::has_pending_pool_work(self)
+    }
 }
 
 // ── Send priority ─────────────────────────────────────────────────────────
 
 /// Whether a `SendBack` should be pushed to the front or back of the work queue.
 ///
-/// `Front` is used for user-initiated Signals (Ctrl+C / KillPipeline) so they
-/// get maximum priority in the single-connection serial loop.
+/// `Front` is used for user-initiated Signals (Ctrl+C / KillPipeline),
+/// Disconnect, and Close so they get maximum priority in the serial loop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendPriority {
     Normal,
@@ -169,9 +201,12 @@ enum SendPriority {
 
 impl SendPriority {
     /// Compute the priority for a user operation — `Front` for KillPipeline,
-    /// `Normal` for everything else.
+    /// Disconnect, and Close; `Normal` for everything else.
     fn for_user_op(op: &UserOperation) -> Self {
-        if matches!(op, UserOperation::KillPipeline { .. }) {
+        if matches!(
+            op,
+            UserOperation::KillPipeline { .. } | UserOperation::Disconnect | UserOperation::Close
+        ) {
             Self::Front
         } else {
             Self::Normal
@@ -193,6 +228,10 @@ pub(super) struct SessionCore<S: SessionBackend = ActiveSession> {
     queues: Queues,
     host_call_state: HostCallState,
     consecutive_receive_transport_failures: u32,
+    disconnect_pending: bool,
+    close_pending: bool,
+    closed: bool,
+    close_error: Option<String>,
 }
 
 impl SessionCore {
@@ -212,7 +251,27 @@ impl<S: SessionBackend> SessionCore<S> {
             queues: Queues::new(first_receive),
             host_call_state: HostCallState::Idle,
             consecutive_receive_transport_failures: 0,
+            disconnect_pending: false,
+            close_pending: false,
+            closed: false,
+            close_error: None,
         }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(super) fn take_close_error(&mut self) -> Option<String> {
+        self.close_error.take()
+    }
+
+    pub(super) fn runspace_pool_state(&self) -> RunspacePoolState {
+        self.active_session.runspace_pool_state()
+    }
+
+    pub(super) fn shell_id(&self) -> Option<String> {
+        self.active_session.shell_id()
     }
 
     pub(super) fn now_ms(&self) -> u64 {
@@ -226,27 +285,6 @@ impl<S: SessionBackend> SessionCore<S> {
 
     // ── Buffered user ops ─────────────────────────────────────────────────
 
-    /// Drop operations that cannot work in single-connection mode.
-    ///
-    /// Disconnect/Reconnect require the parallel session loop: the serial loop
-    /// keeps exactly one request in flight (usually a long-poll Receive), so a
-    /// Disconnect could never be issued concurrently with it. The client API
-    /// rejects these up front ([`crate::RemoteAsyncPowershellClient::disconnect`]);
-    /// this is defense-in-depth — drop the op instead of terminating the session.
-    ///
-    /// Returns `true` when the operation was dropped.
-    fn drop_unsupported_op(op: &UserOperation) -> bool {
-        if matches!(op, UserOperation::Disconnect | UserOperation::Reconnect) {
-            warn!(
-                target: "serial",
-                operation = op.operation_type(),
-                "dropping disconnect/reconnect: not supported in serial (single-connection) mode"
-            );
-            return true;
-        }
-        false
-    }
-
     /// Process ONE buffered user operation, if the connection is idle
     /// (`work_queue` is empty). Only one per call because
     /// `accept_client_operation` may itself call `send()`, moving the
@@ -255,8 +293,8 @@ impl<S: SessionBackend> SessionCore<S> {
         if let Some(op) = self.queues.user_ops.pop_front() {
             diag!("DIAG process buffered: {}", op.operation_type());
             debug!(target: "serial", operation = op.operation_type(), "processing buffered user operation");
-            if Self::drop_unsupported_op(&op) {
-                return Ok(());
+            if matches!(op, UserOperation::Disconnect) {
+                self.disconnect_pending = false;
             }
             let priority = SendPriority::for_user_op(&op);
             self.observe_user_op(&op);
@@ -278,12 +316,37 @@ impl<S: SessionBackend> SessionCore<S> {
     ///   2. `demanded_streams` (server will respond — key exchange, etc.)
     ///   3. pipeline streams from `speculative_streams`
     ///   4. runspace-pool-only speculative → skip (returns `None`)
+    #[cfg(test)]
     pub(super) fn promote_next_request(&mut self) -> anyhow::Result<Option<TrySend>> {
+        self.promote_next_request_with_pool_poll(false)
+    }
+
+    pub(super) fn promote_next_request_with_pool_poll(
+        &mut self,
+        has_pending_pool_waiters: bool,
+    ) -> anyhow::Result<Option<TrySend>> {
         self.next_wakeup_at_ms = None;
         let now_ms = self.now_ms();
 
         if let Some(req) = self.try_promote_work_queue() {
             return Ok(Some(req));
+        }
+
+        // Suppress Receives while Close/Disconnect is pending or while the pool
+        // is not Opened (Disconnecting, Disconnected, Connecting, Closing, Closed).
+        if self.close_pending
+            || self.closed
+            || self.disconnect_pending
+            || matches!(
+                self.active_session.runspace_pool_state(),
+                RunspacePoolState::Disconnecting
+                    | RunspacePoolState::Disconnected
+                    | RunspacePoolState::Connecting
+                    | RunspacePoolState::Closing
+                    | RunspacePoolState::Closed
+            )
+        {
+            return Ok(None);
         }
 
         // Prefer to hold Receives while a host call awaits its answer — the
@@ -300,7 +363,9 @@ impl<S: SessionBackend> SessionCore<S> {
             return Ok(Some(receive));
         }
 
-        self.try_promote_speculative_receive(now_ms)
+        let allow_pool_receive =
+            has_pending_pool_waiters || self.active_session.has_pending_pool_work();
+        self.try_promote_speculative_receive(now_ms, allow_pool_receive)
     }
 
     /// Pop the next item from the work queue (Send operations).
@@ -357,11 +422,15 @@ impl<S: SessionBackend> SessionCore<S> {
     ///
     /// Skips runspace-pool-only streams (would block for OperationTimeout with
     /// no useful data). Pipeline Receives already include runspace pool data.
-    fn try_promote_speculative_receive(&mut self, now_ms: u64) -> anyhow::Result<Option<TrySend>> {
+    fn try_promote_speculative_receive(
+        &mut self,
+        now_ms: u64,
+        allow_pool_receive: bool,
+    ) -> anyhow::Result<Option<TrySend>> {
         let mut earliest_blocked: Option<u64> = None;
         let mut idx_to_take: Option<usize> = None;
         for (idx, s) in self.queues.speculative_streams.iter().enumerate() {
-            if s.command_id().is_none() {
+            if s.command_id().is_none() && !allow_pool_receive {
                 continue;
             }
             let target = TargetId::from_stream(s);
@@ -475,11 +544,11 @@ impl<S: SessionBackend> SessionCore<S> {
             operation = op.operation_type(),
             "user operation received while idle"
         );
-        if Self::drop_unsupported_op(&op) {
-            return Ok(());
-        }
         let priority = SendPriority::for_user_op(&op);
         self.observe_user_op(&op);
+        if matches!(op, UserOperation::Disconnect) {
+            self.disconnect_pending = false;
+        }
         let output = self
             .active_session
             .accept_client_operation(op)
@@ -530,6 +599,19 @@ impl<S: SessionBackend> SessionCore<S> {
             "buffering user operation (HTTP in flight)"
         );
         self.observe_user_op(&op);
+        if matches!(op, UserOperation::Close) {
+            self.queues.user_ops.push_front(op);
+            return;
+        }
+        if matches!(op, UserOperation::Disconnect) {
+            self.disconnect_pending = true;
+            let pos = usize::from(matches!(
+                self.queues.user_ops.front(),
+                Some(UserOperation::Close)
+            ));
+            self.queues.user_ops.insert(pos, op);
+            return;
+        }
         let UserOperation::KillPipeline { pipeline } = &op else {
             self.queues.user_ops.push_back(op);
             return;
@@ -614,6 +696,16 @@ impl<S: SessionBackend> SessionCore<S> {
     /// Drain accumulated user events.
     pub(super) fn drain_user_events(&mut self) -> Vec<UserEvent> {
         std::mem::take(&mut self.queues.user_events)
+    }
+
+    pub(super) fn drain_availability_responses(
+        &mut self,
+    ) -> Vec<(i64, Result<ironposh_psrp::RunspaceAvailability, String>)> {
+        std::mem::take(&mut self.queues.availability_responses)
+    }
+
+    pub(super) fn drain_psrp_user_events(&mut self) -> Vec<ironposh_psrp::PsrpUserEvent> {
+        std::mem::take(&mut self.queues.psrp_user_events)
     }
 
     /// Whether a HostCall is currently active (event loop uses this for `select!` guard).
@@ -715,6 +807,44 @@ impl<S: SessionBackend> SessionCore<S> {
         Ok(())
     }
 
+    /// Handle a transport-level failure on a non-Receive Send request.
+    /// Re-arms polling when a Disconnect aborts, marks closed on CloseFailed,
+    /// and returns the disposition so the outer loop can emit lifecycle events.
+    pub(super) fn handle_send_transport_error(
+        &mut self,
+        conn_id: ConnectionId,
+    ) -> anyhow::Result<TransportErrorDisposition> {
+        let disposition = self.active_session.handle_transport_error(conn_id);
+        match disposition {
+            TransportErrorDisposition::CloseFailed => {
+                self.closed = true;
+            }
+            TransportErrorDisposition::DisconnectAborted => {
+                if let Some(close_out) = self
+                    .active_session
+                    .take_deferred_close()
+                    .context("Failed to launch deferred close after aborted disconnect")?
+                {
+                    self.route_output(close_out, SendPriority::Front)?;
+                } else {
+                    let streams = self.active_session.active_desired_streams();
+                    merge_speculative_streams(&mut self.queues.speculative_streams, streams);
+                }
+            }
+            TransportErrorDisposition::ReconnectAborted => {
+                if let Some(close_out) = self
+                    .active_session
+                    .take_deferred_close()
+                    .context("Failed to launch deferred close after aborted reconnect")?
+                {
+                    self.route_output(close_out, SendPriority::Front)?;
+                }
+            }
+            TransportErrorDisposition::Tolerated | TransportErrorDisposition::Fatal => {}
+        }
+        Ok(disposition)
+    }
+
     /// Whether buffered user operations are still waiting to be processed.
     ///
     /// The main loop drains `user_ops` one op per iteration via
@@ -727,6 +857,16 @@ impl<S: SessionBackend> SessionCore<S> {
     /// while internal work remains.
     pub(super) fn has_pending_buffered_ops(&self) -> bool {
         !self.queues.user_ops.is_empty()
+    }
+
+    /// Whether accumulated effects (user events, availability/rejection replies,
+    /// PSRP user events, or dispatchable host calls) are waiting to be flushed
+    /// to channels before entering an idle wait.
+    pub(super) fn has_pending_effects(&self) -> bool {
+        !self.queues.user_events.is_empty()
+            || !self.queues.availability_responses.is_empty()
+            || !self.queues.psrp_user_events.is_empty()
+            || (!self.is_host_call_active() && !self.queues.host_calls.is_empty())
     }
 
     // ── Internal routing ─────────────────────────────────────────────────
@@ -811,6 +951,25 @@ impl<S: SessionBackend> SessionCore<S> {
             ActiveSessionOutput::OperationSuccess => {
                 trace!(target: "serial", "enqueue: OperationSuccess (no-op)");
             }
+            ActiveSessionOutput::RunspaceAvailability(avail) => {
+                let call_id = avail.call_id;
+                self.queues
+                    .availability_responses
+                    .push((call_id, Ok(avail)));
+            }
+            ActiveSessionOutput::PoolControlRejected { call_id, reason } => {
+                self.queues
+                    .availability_responses
+                    .push((call_id, Err(reason)));
+            }
+            ActiveSessionOutput::PsrpUserEvent(ev) => {
+                self.queues.psrp_user_events.push(*ev);
+            }
+            ActiveSessionOutput::SessionClosed { error } => {
+                info!(target: "serial", ?error, "enqueue: SessionClosed — remote shell deleted");
+                self.close_error = error;
+                self.closed = true;
+            }
             ActiveSessionOutput::Ignore => {}
         }
         Ok(())
@@ -819,6 +978,11 @@ impl<S: SessionBackend> SessionCore<S> {
     fn observe_user_op(&mut self, op: &UserOperation) {
         let now_ms = self.now_ms();
         self.scheduler.note_user_activity(now_ms);
+
+        if matches!(op, UserOperation::Close) {
+            self.close_pending = true;
+            return;
+        }
 
         let UserOperation::KillPipeline { pipeline } = op else {
             return;
@@ -870,6 +1034,10 @@ fn output_type_name(o: &ActiveSessionOutput) -> &'static str {
         ActiveSessionOutput::HostCall(_) => "HostCall",
         ActiveSessionOutput::PendingReceive { .. } => "PendingReceive",
         ActiveSessionOutput::OperationSuccess => "OperationSuccess",
+        ActiveSessionOutput::RunspaceAvailability(_) => "RunspaceAvailability",
+        ActiveSessionOutput::PoolControlRejected { .. } => "PoolControlRejected",
+        ActiveSessionOutput::PsrpUserEvent(_) => "PsrpUserEvent",
+        ActiveSessionOutput::SessionClosed { .. } => "SessionClosed",
         ActiveSessionOutput::Ignore => "Ignore",
         ActiveSessionOutput::SendBackError(_) => "SendBackError",
     }
@@ -895,6 +1063,7 @@ mod tests {
         receive_results: VecDeque<TrySend>,
         transport_error_disposition: TransportErrorDisposition,
         active_streams: Vec<DesiredStream>,
+        pool_state: RunspacePoolState,
     }
 
     impl MockBackend {
@@ -904,6 +1073,7 @@ mod tests {
                 receive_results: VecDeque::new(),
                 transport_error_disposition: TransportErrorDisposition::Fatal,
                 active_streams: Vec::new(),
+                pool_state: RunspacePoolState::Opened,
             }
         }
     }
@@ -943,6 +1113,22 @@ mod tests {
 
         fn active_desired_streams(&self) -> Vec<DesiredStream> {
             self.active_streams.clone()
+        }
+
+        fn runspace_pool_state(&self) -> RunspacePoolState {
+            self.pool_state
+        }
+
+        fn shell_id(&self) -> Option<String> {
+            Some("TEST-SHELL-ID".to_owned())
+        }
+
+        fn take_deferred_close(&mut self) -> Result<Option<ActiveSessionOutput>, PwshCoreError> {
+            Ok(None)
+        }
+
+        fn has_pending_pool_work(&self) -> bool {
+            false
         }
     }
 
@@ -1268,11 +1454,9 @@ mod tests {
         // Buffer a normal op first.
         core.buffer_user_op(UserOperation::InvokeWithSpec {
             uuid: id1,
-            spec: ironposh_client_core::pipeline::PipelineSpec {
-                commands: vec![ironposh_client_core::pipeline::PipelineCommand::new_script(
-                    "test".to_string(),
-                )],
-            },
+            spec: ironposh_client_core::pipeline::PipelineSpec::new(vec![
+                ironposh_client_core::pipeline::PipelineCommand::new_script("test".to_string()),
+            ]),
         });
 
         // Buffer a KillPipeline — should go to front.
@@ -1296,11 +1480,9 @@ mod tests {
         let own = Uuid::new_v4();
         let invoke = |uuid| UserOperation::InvokeWithSpec {
             uuid,
-            spec: ironposh_client_core::pipeline::PipelineSpec {
-                commands: vec![ironposh_client_core::pipeline::PipelineCommand::new_script(
-                    "test".to_string(),
-                )],
-            },
+            spec: ironposh_client_core::pipeline::PipelineSpec::new(vec![
+                ironposh_client_core::pipeline::PipelineCommand::new_script("test".to_string()),
+            ]),
         };
 
         core.buffer_user_op(invoke(other));
@@ -1376,11 +1558,11 @@ mod tests {
             .user_ops
             .push_back(UserOperation::InvokeWithSpec {
                 uuid: Uuid::new_v4(),
-                spec: ironposh_client_core::pipeline::PipelineSpec {
-                    commands: vec![ironposh_client_core::pipeline::PipelineCommand::new_script(
+                spec: ironposh_client_core::pipeline::PipelineSpec::new(vec![
+                    ironposh_client_core::pipeline::PipelineCommand::new_script(
                         "prompt".to_string(),
-                    )],
-                },
+                    ),
+                ]),
             });
 
         // Process one buffered op (the SubmitHostResponse), as the loop does.
@@ -1415,37 +1597,95 @@ mod tests {
         assert_eq!(events2.len(), 0);
     }
 
-    // ── Unsupported ops in serial mode (2 tests) ────────────────────────
+    // ── Disconnect / Reconnect in serial mode (3 tests) ─────────────────
 
     #[test]
-    fn disconnect_reconnect_dropped_when_idle() {
-        // MockBackend panics if the op reaches the backend (op_responses empty),
-        // so this also proves the ops never hit ActiveSession.
-        let mock = MockBackend::new();
+    fn disconnect_and_reconnect_enqueue_requests_when_idle() {
+        let mut mock = MockBackend::new();
+        mock.op_responses
+            .push_back(ActiveSessionOutput::SendBack(vec![dummy_try_send(71)]));
+        mock.op_responses
+            .push_back(ActiveSessionOutput::SendBack(vec![dummy_try_send(72)]));
         let mut core = core_idle(mock);
 
         core.accept_user_op(UserOperation::Disconnect)
-            .expect("Disconnect must be dropped, not terminate the serial loop");
-        core.accept_user_op(UserOperation::Reconnect)
-            .expect("Reconnect must be dropped, not terminate the serial loop");
+            .expect("Disconnect must be accepted in serial mode");
+        let disc = core
+            .promote_next_request()
+            .unwrap()
+            .expect("Disconnect request must promote");
+        assert_eq!(disc.get_connection_id().inner(), 71);
 
-        assert!(
-            core.queues.work.is_empty(),
-            "dropped ops must not enqueue work"
-        );
+        core.accept_user_op(UserOperation::Reconnect)
+            .expect("Reconnect must be accepted in serial mode");
+        let recon = core
+            .promote_next_request()
+            .unwrap()
+            .expect("Reconnect request must promote");
+        assert_eq!(recon.get_connection_id().inner(), 72);
     }
 
     #[test]
-    fn disconnect_dropped_when_buffered() {
-        let mock = MockBackend::new();
+    fn buffered_disconnect_jumps_queue_and_suppresses_receives() {
+        let mut mock = MockBackend::new();
+        mock.op_responses
+            .push_back(ActiveSessionOutput::SendBack(vec![dummy_try_send(81)]));
         let mut core = core_idle(mock);
+        let id = Uuid::new_v4();
+        core.queues.speculative_streams.push(pipeline_stream(id));
 
+        core.buffer_user_op(UserOperation::KillPipeline {
+            pipeline: pipeline_handle(id),
+        });
         core.buffer_user_op(UserOperation::Disconnect);
-        core.process_one_buffered_op()
-            .expect("buffered Disconnect must be dropped, not terminate the serial loop");
+        assert!(matches!(
+            core.queues.user_ops.front(),
+            Some(UserOperation::Disconnect)
+        ));
 
-        assert!(core.queues.user_ops.is_empty());
-        assert!(core.queues.work.is_empty());
+        // While Disconnect is buffered, speculative Receives must not promote.
+        assert!(core.promote_next_request().unwrap().is_none());
+
+        core.process_one_buffered_op().unwrap();
+        assert!(
+            !core.disconnect_pending,
+            "disconnect_pending must clear once Disconnect is dequeued so reconnect can resume Receives"
+        );
+        let req = core
+            .promote_next_request()
+            .unwrap()
+            .expect("Disconnect must promote");
+        assert_eq!(req.get_connection_id().inner(), 81);
+
+        // Once the pool is back to Opened (e.g. after Reconnect or DisconnectFailed),
+        // Receives must promote again rather than staying permanently suppressed.
+        core.active_session
+            .receive_results
+            .push_back(dummy_try_send(82));
+        let resumed = core
+            .promote_next_request()
+            .unwrap()
+            .expect("Receive must promote again once Opened");
+        assert_eq!(resumed.get_connection_id().inner(), 82);
+    }
+
+    #[test]
+    fn receives_suppressed_while_pool_is_disconnected() {
+        let mut mock = MockBackend::new();
+        mock.pool_state = RunspacePoolState::Disconnected;
+        mock.receive_results.push_back(dummy_try_send(90));
+        let mut core = core_idle(mock);
+        core.queues
+            .speculative_streams
+            .push(pipeline_stream(Uuid::new_v4()));
+        core.queues
+            .demanded_streams
+            .push_back(pipeline_stream(Uuid::new_v4()));
+
+        assert!(
+            core.promote_next_request().unwrap().is_none(),
+            "no Receives may promote while Disconnected"
+        );
     }
 
     // ── Scheduler integration (2 tests) ─────────────────────────────────
@@ -1533,6 +1773,20 @@ mod tests {
             }
             fn active_desired_streams(&self) -> Vec<DesiredStream> {
                 Vec::new()
+            }
+            fn runspace_pool_state(&self) -> RunspacePoolState {
+                RunspacePoolState::Opened
+            }
+            fn shell_id(&self) -> Option<String> {
+                None
+            }
+            fn take_deferred_close(
+                &mut self,
+            ) -> Result<Option<ActiveSessionOutput>, PwshCoreError> {
+                Ok(None)
+            }
+            fn has_pending_pool_work(&self) -> bool {
+                false
             }
         }
 
@@ -1777,5 +2031,47 @@ mod tests {
             core.tolerate_receive_transport_error(ConnectionId::test_new(1))
                 .expect("tally reset means these are tolerated");
         }
+    }
+
+    // ── Close (WS-Man Delete) in serial mode ────────────────────────────
+
+    #[test]
+    fn close_jumps_queue_suppresses_receives_and_marks_closed() {
+        let mut mock = MockBackend::new();
+        mock.op_responses
+            .push_back(ActiveSessionOutput::SendBack(vec![dummy_try_send(99)]));
+
+        let mut core = core_idle(mock);
+        let id = Uuid::new_v4();
+        core.queues.speculative_streams.push(pipeline_stream(id));
+
+        // Buffer Close while an HTTP request is in flight: must jump ahead of other ops
+        // and suppress any speculative/demanded Receives.
+        core.buffer_user_op(UserOperation::KillPipeline {
+            pipeline: pipeline_handle(id),
+        });
+        core.buffer_user_op(UserOperation::Close);
+        assert!(matches!(
+            core.queues.user_ops.front(),
+            Some(UserOperation::Close)
+        ));
+
+        core.process_one_buffered_op().unwrap();
+        let req = core
+            .promote_next_request()
+            .unwrap()
+            .expect("Delete request must be promoted");
+        assert_eq!(req.get_connection_id().inner(), 99);
+
+        // No further Receives promoted while close is pending.
+        assert!(core.promote_next_request().unwrap().is_none());
+
+        // SessionClosed marks the core closed.
+        core.route_output(
+            ActiveSessionOutput::SessionClosed { error: None },
+            SendPriority::Normal,
+        )
+        .unwrap();
+        assert!(core.is_closed());
     }
 }

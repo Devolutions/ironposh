@@ -48,13 +48,51 @@ pub enum Method {
 pub enum HttpBody {
     Xml(String),
     Encrypted(Vec<u8>),
+    /// Chunked (>16 KiB) SSPI-sealed payload sent with `multipart/x-multi-encrypted`.
+    MultiEncrypted(Vec<u8>),
     Text(String),
     None,
 }
 
 impl HttpBody {
     pub fn is_encrypted(&self) -> bool {
-        matches!(self, Self::Encrypted(_))
+        matches!(self, Self::Encrypted(_) | Self::MultiEncrypted(_))
+    }
+
+    pub fn as_encrypted_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Encrypted(bytes) | Self::MultiEncrypted(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when an HTTP `Content-Type` header indicates a WinRM
+    /// SSPI-sealed payload (`multipart/encrypted` or `multipart/x-multi-encrypted`).
+    pub fn is_encrypted_content_type(content_type: &str) -> bool {
+        let lower = content_type.to_ascii_lowercase();
+        lower.contains("multipart/encrypted") || lower.contains("multipart/x-multi-encrypted")
+    }
+
+    /// Extract the `boundary` parameter from a response's `Content-Type` header,
+    /// stripping optional surrounding quotes.
+    pub fn extract_multipart_boundary(headers: &[(String, String)]) -> Option<String> {
+        let ct = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())?;
+
+        for param in ct.split(';').skip(1) {
+            let trimmed = param.trim();
+            if let Some((key, val)) = trimmed.split_once('=')
+                && key.trim().eq_ignore_ascii_case("boundary")
+            {
+                let unquoted = val.trim().trim_matches('"').trim();
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_owned());
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn empty() -> Self {
@@ -69,6 +107,9 @@ impl HttpBody {
             Self::Encrypted(_) => {
                 r#"multipart/encrypted;protocol="application/HTTP-SPNEGO-session-encrypted";boundary="Encrypted Boundary""#
             }
+            Self::MultiEncrypted(_) => {
+                r#"multipart/x-multi-encrypted;protocol="application/HTTP-SPNEGO-session-encrypted";boundary="Encrypted Boundary""#
+            }
             Self::Text(_) | Self::None => "text/plain; charset=utf-8",
         }
     }
@@ -76,7 +117,7 @@ impl HttpBody {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Xml(content) | Self::Text(content) => content.is_empty(),
-            Self::Encrypted(content) => content.is_empty(),
+            Self::Encrypted(content) | Self::MultiEncrypted(content) => content.is_empty(),
             Self::None => true,
         }
     }
@@ -85,7 +126,7 @@ impl HttpBody {
     pub fn len(&self) -> usize {
         match self {
             Self::Xml(content) | Self::Text(content) => content.len(),
-            Self::Encrypted(content) => content.len(),
+            Self::Encrypted(content) | Self::MultiEncrypted(content) => content.len(),
             Self::None => 0,
         }
     }
@@ -94,9 +135,11 @@ impl HttpBody {
     pub fn as_str(&self) -> Result<&str, crate::PwshCoreError> {
         match self {
             Self::Xml(content) | Self::Text(content) => Ok(content),
-            Self::Encrypted(_) => Err(crate::PwshCoreError::InternalError(
-                "Cannot convert binary encrypted content to &str".to_owned(),
-            )),
+            Self::Encrypted(_) | Self::MultiEncrypted(_) => {
+                Err(crate::PwshCoreError::InternalError(
+                    "Cannot convert binary encrypted content to &str".to_owned(),
+                ))
+            }
             Self::None => Ok(""),
         }
     }

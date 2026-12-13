@@ -49,6 +49,11 @@ export interface WasmRunningCommand {
 ";
 
 impl WasmPowerShellClient {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn clone_inner(&self) -> RemoteAsyncPowershellClient {
+        self.client.clone()
+    }
+
     pub(crate) async fn start_command(
         &mut self,
         script: String,
@@ -219,18 +224,32 @@ impl WasmPowerShellClient {
             }
         })?;
 
+        let connect_shell_id = parse_connect_shell_id(config.connect_shell_id.as_deref())?;
+
         let http_client = GatewayHttpViaWSClient::new(url, config.gateway_token.clone());
         let internal_config: WinRmConfig = config.into();
         // Use serial (single-connection) session loop for WASM/Gateway mode.
         // Gateway enforces jti-based token replay detection, so only one WebSocket
-        // connection is allowed per token. Serial mode serializes all WinRM operations.
-        let (client, host_io, session_event_rx, task) =
-            RemoteAsyncPowershellClient::open_task_serial(internal_config, http_client);
+        // connection is allowed per token. Serial mode serializes all WinRM operations
+        // and supports Disconnect/Reconnect and connect_shell_id reattach.
+        let ironposh_async::client::OpenedSession {
+            client,
+            host_io,
+            session_events: session_event_rx,
+            lifecycle_events: lifecycle_event_rx,
+            connection_task: task,
+        } = RemoteAsyncPowershellClient::open_task_serial(
+            internal_config,
+            connect_shell_id,
+            http_client,
+        );
+
+        let session_event_handler: Function = session_event_handler.unchecked_into();
+        let lifecycle_event_handler = session_event_handler.clone();
 
         // Spawn session event handler task
         spawn_local(async move {
             let mut session_event_rx = session_event_rx;
-            let session_event_handler = session_event_handler.unchecked_into::<Function>();
             while let Some(event) = session_event_rx.next().await {
                 let event: JsSessionEvent = event.into();
                 if let Err(e) = session_event_handler.call1(&JsValue::NULL, &event.into()) {
@@ -238,6 +257,18 @@ impl WasmPowerShellClient {
                 }
             }
             info!("session event handler task exiting");
+        });
+
+        // Forward runspace pool lifecycle events (Disconnected/Reconnected/etc.)
+        spawn_local(async move {
+            let mut lifecycle_event_rx = lifecycle_event_rx;
+            while let Some(event) = lifecycle_event_rx.next().await {
+                let event: JsSessionEvent = event.into();
+                if let Err(e) = lifecycle_event_handler.call1(&JsValue::NULL, &event.into()) {
+                    error!(?e, "failed to call lifecycle event handler");
+                }
+            }
+            info!("lifecycle event handler task exiting");
         });
 
         let (host_call_rx, submitter) = host_io.into_parts();
@@ -397,24 +428,54 @@ impl WasmPowerShellClient {
             Ok(JsValue::NULL)
         })
     }
+
+    /// Reconnect a previously disconnected runspace pool shell (MS-WSMV Reconnect).
+    #[wasm_bindgen]
+    pub fn reconnect(&self) -> Promise {
+        info!("reconnecting PowerShell client");
+        let mut client = self.client.clone();
+        future_to_promise(async move {
+            client.reconnect().await.map_err(WasmError::from)?;
+            info!("PowerShell client reconnect requested");
+            Ok(JsValue::NULL)
+        })
+    }
+
+    /// Gracefully close and delete the remote WinRM shell (WS-Transfer Delete).
+    #[wasm_bindgen]
+    pub fn close(&self) -> Promise {
+        info!("closing PowerShell client (WS-Man Delete)");
+        let mut client = self.client.clone();
+        future_to_promise(async move {
+            client.close().await.map_err(WasmError::from)?;
+            info!("PowerShell client closed");
+            Ok(JsValue::NULL)
+        })
+    }
 }
 
 async fn disconnect_client(mut client: RemoteAsyncPowershellClient) -> Result<(), WasmError> {
-    // The web client always runs the serial session loop, where disconnect is not
-    // supported yet. The WebTerminal component calls disconnect() fire-and-forget,
-    // so resolve with a warning instead of rejecting (an unhandled rejection would
-    // surface as console noise on every page teardown).
-    if let Err(e) = client.disconnect().await {
-        tracing::warn!(error = %e, "disconnect is a no-op in serial mode; session will close with the page");
-    }
-    Ok(())
+    client.disconnect().await.map_err(WasmError::from)
+}
+
+fn parse_connect_shell_id(raw: Option<&str>) -> Result<Option<uuid::Uuid>, WasmError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = trimmed
+        .strip_prefix("uuid:")
+        .or_else(|| trimmed.strip_prefix("UUID:"))
+        .unwrap_or(trimmed);
+    uuid::Uuid::parse_str(normalized)
+        .map(Some)
+        .map_err(|e| WasmError::InvalidArgument(format!("Invalid connect_shell_id UUID: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures::FutureExt;
-    use ironposh_async::HttpClient;
+    use ironposh_async::{HttpClient, PoolLifecycleEvent, SessionEvent};
     use ironposh_client_core::connector::{
         config::{AuthenticatorConfig, TlsOptions},
         connection_pool::TrySend,
@@ -422,6 +483,7 @@ mod tests {
         TransportSecurity, WinRmConfig,
     };
     use ironposh_psrp::{HostDefaultData, HostInfo, Size};
+    use tsify::Tsify;
 
     struct NeverHttpClient;
 
@@ -435,14 +497,66 @@ mod tests {
     }
 
     #[test]
-    fn web_disconnect_resolves_in_serial_mode() {
-        let (client, _host_io, _session_event_rx, _task) =
-            RemoteAsyncPowershellClient::open_task_serial(test_config(), NeverHttpClient);
+    fn web_disconnect_queues_in_serial_mode() {
+        let ironposh_async::client::OpenedSession {
+            client,
+            host_io: _host_io,
+            session_events: _session_event_rx,
+            lifecycle_events: _lifecycle_event_rx,
+            connection_task: _task,
+        } = RemoteAsyncPowershellClient::open_task_serial(test_config(), None, NeverHttpClient);
 
         disconnect_client(client)
             .now_or_never()
-            .expect("serial disconnect must complete immediately")
-            .expect("web disconnect must resolve (with a warning) in serial mode");
+            .expect("serial disconnect request must queue immediately")
+            .expect("web disconnect must succeed in serial mode");
+    }
+
+    #[test]
+    fn parse_connect_shell_id_handles_empty_plain_and_uuid_prefix() {
+        let expected = uuid::Uuid::parse_str("2D6534D0-6B12-40E3-B773-CBA26459CFA8").unwrap();
+        assert_eq!(parse_connect_shell_id(None).unwrap(), None);
+        assert_eq!(parse_connect_shell_id(Some("   ")).unwrap(), None);
+        assert_eq!(
+            parse_connect_shell_id(Some("2D6534D0-6B12-40E3-B773-CBA26459CFA8")).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_connect_shell_id(Some("uuid:2d6534d0-6b12-40e3-b773-cba26459cfa8")).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_connect_shell_id(Some("UUID:2D6534D0-6B12-40E3-B773-CBA26459CFA8")).unwrap(),
+            Some(expected)
+        );
+        assert!(parse_connect_shell_id(Some("not-a-uuid")).is_err());
+    }
+
+    #[test]
+    fn wasm_config_ts_decl_keeps_connect_shell_id_optional() {
+        assert!(
+            WasmWinRmConfig::DECL.contains("connect_shell_id?:"),
+            "connect_shell_id must remain optional in TS so existing JS callers compile; got:\n{}",
+            WasmWinRmConfig::DECL
+        );
+    }
+
+    #[test]
+    fn js_session_event_converts_lifecycle_and_user_events() {
+        assert!(JsSessionEvent::DECL.contains("Disconnected"));
+        assert!(JsSessionEvent::DECL.contains("Reconnected"));
+        assert!(JsSessionEvent::DECL.contains("PsrpUserEvent"));
+
+        let disc = JsSessionEvent::from(PoolLifecycleEvent::Disconnected {
+            shell_id: Some("ABC".to_string()),
+        });
+        assert!(matches!(
+            disc,
+            JsSessionEvent::Disconnected { shell_id } if shell_id.as_deref() == Some("ABC")
+        ));
+
+        let closed = JsSessionEvent::from(SessionEvent::Closed);
+        assert!(matches!(closed, JsSessionEvent::Closed));
     }
 
     fn test_config() -> WinRmConfig {

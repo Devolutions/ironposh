@@ -73,6 +73,22 @@ pub enum ActiveSessionOutput {
     PendingReceive {
         desired_streams: Vec<DesiredStream>,
     },
+    /// The remote shell has been closed (WS-Transfer Delete completed or finalized).
+    /// `error` is `Some` when the remote Delete returned a non-benign SOAP fault or
+    /// unexpected response; `None` when the shell was cleanly deleted (or already absent).
+    SessionClosed {
+        error: Option<String>,
+    },
+    /// Server response to `SetMaxRunspaces`, `SetMinRunspaces`, `GetAvailableRunspaces`, or `ResetRunspaceState`.
+    RunspaceAvailability(ironposh_psrp::RunspaceAvailability),
+    /// A pool-management request could not be sent (e.g. pool not Opened); callers awaiting
+    /// `call_id` must be failed immediately rather than hanging.
+    PoolControlRejected {
+        call_id: i64,
+        reason: String,
+    },
+    /// Server-forwarded PowerShell `USER_EVENT` (MS-PSRP §2.2.2.9).
+    PsrpUserEvent(Box<ironposh_psrp::PsrpUserEvent>),
     OperationSuccess,
     Ignore,
 }
@@ -83,8 +99,11 @@ impl ActiveSessionOutput {
             Self::HostCall { .. } => 1,
             Self::SendBack(_) | Self::SendAndThenReceive { .. } | Self::PendingReceive { .. } => 2,
             Self::SendBackError(_) => 3,
-            Self::UserEvent(_) => 4,
-            Self::OperationSuccess => 5,
+            Self::UserEvent(_)
+            | Self::RunspaceAvailability(_)
+            | Self::PoolControlRejected { .. }
+            | Self::PsrpUserEvent(_) => 4,
+            Self::OperationSuccess | Self::SessionClosed { .. } => 5,
             Self::Ignore => 6,
         }
     }
@@ -106,7 +125,6 @@ impl Ord for ActiveSessionOutput {
     }
 }
 
-#[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum UserOperation {
     InvokeWithSpec {
@@ -134,6 +152,40 @@ pub enum UserOperation {
     Disconnect,
     /// reconnect a previously disconnected runspace pool shell (MS-WSMV Reconnect)
     Reconnect,
+    /// close and delete the remote runspace pool shell (WS-Transfer Delete)
+    Close,
+    /// stream an input object (`PIPELINE_INPUT`) to a running pipeline
+    SendPipelineInput {
+        pipeline: PipelineHandle,
+        value: PsValue,
+    },
+    /// close the input stream (`END_OF_PIPELINE_INPUT`) of a running pipeline
+    EndPipelineInput {
+        pipeline: PipelineHandle,
+    },
+    /// update the maximum runspace count on the server pool (`SET_MAX_RUNSPACES`)
+    SetMaxRunspaces {
+        max_runspaces: i32,
+        call_id: i64,
+    },
+    /// update the minimum runspace count on the server pool (`SET_MIN_RUNSPACES`)
+    SetMinRunspaces {
+        min_runspaces: i32,
+        call_id: i64,
+    },
+    /// query available runspaces on the server pool (`GET_AVAILABLE_RUNSPACES`)
+    GetAvailableRunspaces {
+        call_id: i64,
+    },
+    /// reset the remote runspace state (`RESET_RUNSPACE_STATE`)
+    ResetRunspaceState {
+        call_id: i64,
+    },
+    /// invoke `GET_COMMAND_METADATA` discovery pipeline
+    GetCommandMetadata {
+        uuid: uuid::Uuid,
+        request: ironposh_psrp::GetCommandMetadata,
+    },
 }
 
 impl UserOperation {
@@ -145,22 +197,40 @@ impl UserOperation {
             Self::CancelHostCall { .. } => "CancelHostCall",
             Self::Disconnect => "Disconnect",
             Self::Reconnect => "Reconnect",
+            Self::Close => "Close",
+            Self::SendPipelineInput { .. } => "SendPipelineInput",
+            Self::EndPipelineInput { .. } => "EndPipelineInput",
+            Self::SetMaxRunspaces { .. } => "SetMaxRunspaces",
+            Self::SetMinRunspaces { .. } => "SetMinRunspaces",
+            Self::GetAvailableRunspaces { .. } => "GetAvailableRunspaces",
+            Self::ResetRunspaceState { .. } => "ResetRunspaceState",
+            Self::GetCommandMetadata { .. } => "GetCommandMetadata",
         }
     }
 }
 
 /// Outcome of a transport-level failure on an in-flight connection,
-/// correlated against the disconnect/reconnect bookkeeping.
+/// correlated against the disconnect/reconnect/close bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportErrorDisposition {
     /// Unexpected failure; the session cannot continue.
     Fatal,
-    /// Failure on a dying/stale connection during disconnect; ignore it.
+    /// Failure on a dying/stale connection during disconnect or close; ignore it.
     Tolerated,
     /// The Disconnect request itself failed; the pool reverted to Opened.
     DisconnectAborted,
     /// The Reconnect request itself failed; the pool reverted to Disconnected.
     ReconnectAborted,
+    /// The Close (Delete) request failed at the transport layer; the pool is marked Closed.
+    CloseFailed,
+}
+
+/// Ordered sequence of WS-Man `Send` SOAP envelopes belonging to one fragmented PSRP
+/// message, plus the optional Receive streams to schedule once the final envelope lands.
+#[derive(Debug)]
+struct OrderedSendBatch {
+    envelopes: std::collections::VecDeque<String>,
+    then_receive: Option<Vec<DesiredStream>>,
 }
 
 /// Manages post-connect PSRP operations. Produces `TrySend` for the caller to send.
@@ -174,11 +244,31 @@ pub struct ActiveSession {
     /// Connection carrying an in-flight Reconnect request, so late responses from
     /// pre-disconnect traffic are not mistaken for the ReconnectResponse.
     reconnect_conn_id: Option<ConnectionId>,
-    /// Connections carrying an in-flight Receive. Only these are retired on Disconnect
+    /// Connection carrying an in-flight Close (WS-Transfer Delete) request.
+    close_conn_id: Option<ConnectionId>,
+    /// Set when `UserOperation::Close` arrived while a Disconnect or Reconnect
+    /// was in flight; once that transition settles, Close is fired immediately.
+    close_requested_after_transition: bool,
+    /// Set when `UserOperation::Disconnect` arrived while ordered `Send` envelopes
+    /// were still in flight; fired once all queued sends are acknowledged (MS-PSRP §3.1.4.9).
+    disconnect_requested_after_sends: bool,
+    /// Connection carrying the current envelope of a multi-envelope ordered WS-Man `Send`
+    /// sequence (used when a PSRP message spans multiple `MaxEnvelopeSize`-bounded envelopes).
+    ordered_send_conn_id: Option<ConnectionId>,
+    /// Remaining SOAP XML envelopes and optional trailing Receive streams for in-flight
+    /// ordered `Send` sequences.
+    pending_ordered_sends: std::collections::VecDeque<OrderedSendBatch>,
+    /// Connections carrying an in-flight WS-Man `Command` (`CreatePipeline` /
+    /// `GetCommandMetadata`) so `Disconnect` waits for them to settle first.
+    outstanding_command_conns: std::collections::HashSet<ConnectionId>,
+    /// Connections carrying an in-flight Receive. Only these are retired on Disconnect/Close
     /// (the long-poll Receive is the doomed straggler); in-flight Command/Send/Signal
     /// responses must NOT be discarded.
     outstanding_receive_conns: std::collections::HashSet<ConnectionId>,
-    /// Connections retired at Disconnect time (the dying Receive). Their one straggler
+    /// Subset of `outstanding_receive_conns` carrying a runspace-pool-only Receive, so
+    /// parallel mode can avoid launching duplicate concurrent pool Receives.
+    outstanding_pool_receive_conns: std::collections::HashSet<ConnectionId>,
+    /// Connections retired at Disconnect/Close time (the dying Receive). Their one straggler
     /// completion/error is ignored regardless of the current pool state — including after a
     /// reconnect returns the pool to Opened — so a late stale response cannot kill the
     /// session.
@@ -193,7 +283,14 @@ impl ActiveSession {
             connection_pool,
             disconnect_conn_id: None,
             reconnect_conn_id: None,
+            close_conn_id: None,
+            close_requested_after_transition: false,
+            disconnect_requested_after_sends: false,
+            ordered_send_conn_id: None,
+            pending_ordered_sends: std::collections::VecDeque::new(),
+            outstanding_command_conns: std::collections::HashSet::new(),
             outstanding_receive_conns: std::collections::HashSet::new(),
+            outstanding_pool_receive_conns: std::collections::HashSet::new(),
             retired_conn_ids: std::collections::HashSet::new(),
         }
     }
@@ -201,9 +298,16 @@ impl ActiveSession {
     /// Record that a Receive was dispatched on `conn`. Used to track which connections
     /// carry the long-poll Receive so that, on Disconnect, only those are retired (a
     /// concurrent Command/Send/Signal response must not be discarded). The session loop
-    /// calls this for the initial poll; [`Self::fire_receive`] records the rest.
+    /// calls this for the initial poll (which is always a pool-stream Receive);
+    /// [`Self::fire_receive`] records the rest.
     pub fn note_receive_sent(&mut self, conn: ConnectionId) {
         self.outstanding_receive_conns.insert(conn);
+        self.outstanding_pool_receive_conns.insert(conn);
+    }
+
+    /// `true` when at least one runspace-pool-only `Receive` is currently in flight.
+    pub fn has_outstanding_pool_receive(&self) -> bool {
+        !self.outstanding_pool_receive_conns.is_empty()
     }
 
     /// Mark connections as retired: their next completion or transport error is a doomed
@@ -240,12 +344,16 @@ impl ActiveSession {
         desired_streams: Vec<DesiredStream>,
         hold_secs: Option<f64>,
     ) -> Result<TrySend, PwshCoreError> {
+        let is_pool_only = desired_streams.iter().all(|s| s.command_id().is_none());
         let recv_xml = self
             .runspace_pool
             .fire_receive(desired_streams, hold_secs)?;
         let ts_send = self.connection_pool.send(&recv_xml)?;
-        self.outstanding_receive_conns
-            .insert(ts_send.get_connection_id());
+        let conn_id = ts_send.get_connection_id();
+        self.outstanding_receive_conns.insert(conn_id);
+        if is_pool_only {
+            self.outstanding_pool_receive_conns.insert(conn_id);
+        }
         Ok(ts_send)
     }
 
@@ -262,6 +370,12 @@ impl ActiveSession {
     /// tolerating a transport error on an in-flight Receive.
     pub fn active_desired_streams(&self) -> Vec<DesiredStream> {
         self.runspace_pool.compute_active_desired_streams()
+    }
+
+    /// `true` while a runspace-pool-level exchange (e.g. PSRP key exchange) is
+    /// awaiting a server response on the runspace-pool stream.
+    pub fn has_pending_pool_work(&self) -> bool {
+        self.runspace_pool.has_pending_pool_work()
     }
 
     /// Client-initiated operation → produce network work (`TrySend`) or a user-level event.
@@ -293,6 +407,23 @@ impl ActiveSession {
                 }
                 info!(pipeline_uuid = %uuid, "invoking pipeline with spec");
 
+                if self.runspace_pool.spec_needs_key_exchange(&spec) {
+                    info!(
+                        pipeline_uuid = %uuid,
+                        "deferring pipeline invoke carrying SecureString until PSRP session key is established"
+                    );
+                    if let Some(send_xmls) = self
+                        .runspace_pool
+                        .defer_invoke_for_key_exchange(uuid, spec)?
+                    {
+                        return self.enqueue_send_sequence(
+                            send_xmls,
+                            Some(DesiredStream::runspace_pool_streams()),
+                        );
+                    }
+                    return Ok(ActiveSessionOutput::OperationSuccess);
+                }
+
                 // Single operation: create, populate, and invoke pipeline
                 let invoke_xml = self.runspace_pool.invoke_spec(uuid, spec)?;
                 info!(xml_length = invoke_xml.len(), "built invoke XML request");
@@ -300,6 +431,10 @@ impl ActiveSession {
 
                 // Send the invoke request
                 let send_invoke = self.connection_pool.send(&invoke_xml)?;
+                if self.runspace_pool.pipeline_has_pending_sends(uuid) {
+                    self.outstanding_command_conns
+                        .insert(send_invoke.get_connection_id());
+                }
                 info!(invoke_request = ?send_invoke, "queued invoke request");
 
                 Ok(ActiveSessionOutput::SendBack(vec![send_invoke]))
@@ -307,6 +442,18 @@ impl ActiveSession {
 
             UserOperation::KillPipeline { pipeline } => {
                 info!(pipeline_id = %pipeline.id(), "killing pipeline");
+
+                // If the pipeline was deferred waiting on PSRP key exchange, cancel it
+                // before it is ever created on the server and emit PipelineFinished immediately.
+                if self.runspace_pool.cancel_deferred_invoke(pipeline.id()) {
+                    info!(
+                        pipeline_id = %pipeline.id(),
+                        "cancelled deferred secure-string pipeline before Command creation"
+                    );
+                    return Ok(ActiveSessionOutput::UserEvent(
+                        UserEvent::PipelineFinished { pipeline },
+                    ));
+                }
 
                 // 1) Build the Signal request
                 let kill_xml = self.runspace_pool.kill_pipeline(&pipeline);
@@ -374,24 +521,18 @@ impl ActiveSession {
 
             UserOperation::Disconnect => {
                 info!("disconnecting runspace pool");
-                let disconnect_xml = match self.runspace_pool.fire_disconnect() {
-                    Ok(xml) => xml,
-                    Err(e @ PwshCoreError::InvalidState(_)) => {
-                        // Mistimed operation (e.g. already disconnecting) — non-fatal.
-                        warn!(error = %e, "ignoring mistimed Disconnect operation");
-                        return Ok(ActiveSessionOutput::Ignore);
-                    }
-                    Err(e) => return Err(e),
-                };
-                let ts_send = self.connection_pool.send(&disconnect_xml)?;
-                self.disconnect_conn_id = Some(ts_send.get_connection_id());
-                // fire_disconnect() only succeeds from Opened, so we were Opened: retire the
-                // connections carrying the in-flight long-poll Receive(s). Their stragglers
-                // are then ignored in any state (even after a later reconnect). Only Receive
-                // connections are retired, so a concurrent Command/Send response is kept.
-                let doomed: Vec<ConnectionId> = self.outstanding_receive_conns.drain().collect();
-                self.retire_connections(doomed);
-                Ok(ActiveSessionOutput::SendBack(vec![ts_send]))
+                if self.runspace_pool.state == crate::runspace_pool::RunspacePoolState::Opened
+                    && (self.ordered_send_conn_id.is_some()
+                        || !self.pending_ordered_sends.is_empty()
+                        || !self.outstanding_command_conns.is_empty())
+                {
+                    info!(
+                        "deferring Disconnect until in-flight Commands and ordered Sends settle (MS-PSRP §3.1.4.9)"
+                    );
+                    self.disconnect_requested_after_sends = true;
+                    return Ok(ActiveSessionOutput::OperationSuccess);
+                }
+                self.begin_disconnect()
             }
 
             UserOperation::Reconnect => {
@@ -408,6 +549,167 @@ impl ActiveSession {
                 let ts_send = self.connection_pool.send(&reconnect_xml)?;
                 self.reconnect_conn_id = Some(ts_send.get_connection_id());
                 Ok(ActiveSessionOutput::SendBack(vec![ts_send]))
+            }
+
+            UserOperation::Close => {
+                info!("closing runspace pool shell (WS-Man Delete)");
+                match self.runspace_pool.state {
+                    crate::runspace_pool::RunspacePoolState::Closed => {
+                        Ok(ActiveSessionOutput::SessionClosed { error: None })
+                    }
+                    crate::runspace_pool::RunspacePoolState::Closing => {
+                        Ok(ActiveSessionOutput::OperationSuccess)
+                    }
+                    crate::runspace_pool::RunspacePoolState::Disconnecting
+                    | crate::runspace_pool::RunspacePoolState::Connecting => {
+                        info!(
+                            state = ?self.runspace_pool.state,
+                            "deferring Close until in-flight disconnect/reconnect settles"
+                        );
+                        self.close_requested_after_transition = true;
+                        Ok(ActiveSessionOutput::OperationSuccess)
+                    }
+                    _ => self.begin_close(),
+                }
+            }
+
+            UserOperation::SendPipelineInput { pipeline, value } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    warn!(
+                        pipeline_id = %pipeline.id(),
+                        state = ?self.runspace_pool.state,
+                        "ignoring SendPipelineInput while runspace pool is not Opened"
+                    );
+                    return Ok(ActiveSessionOutput::Ignore);
+                }
+                let batches = match self.runspace_pool.enqueue_or_send_pipeline_input(
+                    &pipeline,
+                    crate::runspace_pool::pool::PendingPipelineInputOp::Input(value),
+                ) {
+                    Ok(batches) => batches,
+                    Err(e @ PwshCoreError::InvalidState(_)) => {
+                        // Pipeline finished or was cancelled before this input reached the loop;
+                        // drop locally so unrelated pipelines and the session stay alive.
+                        warn!(
+                            pipeline_id = %pipeline.id(),
+                            error = %e,
+                            "ignoring late SendPipelineInput for finished/unknown pipeline"
+                        );
+                        return Ok(ActiveSessionOutput::Ignore);
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.enqueue_many_send_sequences(batches)
+            }
+
+            UserOperation::EndPipelineInput { pipeline } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    warn!(
+                        pipeline_id = %pipeline.id(),
+                        state = ?self.runspace_pool.state,
+                        "ignoring EndPipelineInput while runspace pool is not Opened"
+                    );
+                    return Ok(ActiveSessionOutput::Ignore);
+                }
+                let batches = match self.runspace_pool.enqueue_or_send_pipeline_input(
+                    &pipeline,
+                    crate::runspace_pool::pool::PendingPipelineInputOp::EndOfInput,
+                ) {
+                    Ok(batches) => batches,
+                    Err(e @ PwshCoreError::InvalidState(_)) => {
+                        warn!(
+                            pipeline_id = %pipeline.id(),
+                            error = %e,
+                            "ignoring late EndPipelineInput for finished/unknown pipeline"
+                        );
+                        return Ok(ActiveSessionOutput::Ignore);
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.enqueue_many_send_sequences(batches)
+            }
+
+            UserOperation::SetMaxRunspaces {
+                max_runspaces,
+                call_id,
+            } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    return Ok(ActiveSessionOutput::PoolControlRejected {
+                        call_id,
+                        reason: format!(
+                            "cannot run SetMaxRunspaces while runspace pool is {:?}",
+                            self.runspace_pool.state
+                        ),
+                    });
+                }
+                let send_xmls = self
+                    .runspace_pool
+                    .send_set_max_runspaces(max_runspaces, call_id)?;
+                self.enqueue_send_sequence(send_xmls, Some(DesiredStream::runspace_pool_streams()))
+            }
+
+            UserOperation::SetMinRunspaces {
+                min_runspaces,
+                call_id,
+            } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    return Ok(ActiveSessionOutput::PoolControlRejected {
+                        call_id,
+                        reason: format!(
+                            "cannot run SetMinRunspaces while runspace pool is {:?}",
+                            self.runspace_pool.state
+                        ),
+                    });
+                }
+                let send_xmls = self
+                    .runspace_pool
+                    .send_set_min_runspaces(min_runspaces, call_id)?;
+                self.enqueue_send_sequence(send_xmls, Some(DesiredStream::runspace_pool_streams()))
+            }
+
+            UserOperation::GetAvailableRunspaces { call_id } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    return Ok(ActiveSessionOutput::PoolControlRejected {
+                        call_id,
+                        reason: format!(
+                            "cannot run GetAvailableRunspaces while runspace pool is {:?}",
+                            self.runspace_pool.state
+                        ),
+                    });
+                }
+                let send_xmls = self.runspace_pool.send_get_available_runspaces(call_id)?;
+                self.enqueue_send_sequence(send_xmls, Some(DesiredStream::runspace_pool_streams()))
+            }
+
+            UserOperation::ResetRunspaceState { call_id } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    return Ok(ActiveSessionOutput::PoolControlRejected {
+                        call_id,
+                        reason: format!(
+                            "cannot run ResetRunspaceState while runspace pool is {:?}",
+                            self.runspace_pool.state
+                        ),
+                    });
+                }
+                let send_xmls = self.runspace_pool.send_reset_runspace_state(call_id)?;
+                self.enqueue_send_sequence(send_xmls, Some(DesiredStream::runspace_pool_streams()))
+            }
+
+            UserOperation::GetCommandMetadata { uuid, request } => {
+                if self.runspace_pool.state != crate::runspace_pool::RunspacePoolState::Opened {
+                    return Ok(ActiveSessionOutput::UserEvent(
+                        UserEvent::PipelineFinished {
+                            pipeline: PipelineHandle::new(uuid),
+                        },
+                    ));
+                }
+                let invoke_xml = self
+                    .runspace_pool
+                    .invoke_get_command_metadata(uuid, &request)?;
+                let send_invoke = self.connection_pool.send(&invoke_xml)?;
+                self.outstanding_command_conns
+                    .insert(send_invoke.get_connection_id());
+                Ok(ActiveSessionOutput::SendBack(vec![send_invoke]))
             }
         }
     }
@@ -427,8 +729,10 @@ impl ActiveSession {
 
         let conn_id = response.connection_id();
         // This connection's in-flight request has completed; note whether it was a Receive
-        // so a reauth retry can keep the Receive tracking on its new connection.
+        // or Command so a reauth retry can keep tracking on its new connection.
         let was_receive = self.outstanding_receive_conns.remove(&conn_id);
+        let was_pool_receive = self.outstanding_pool_receive_conns.remove(&conn_id);
+        let was_command = self.outstanding_command_conns.remove(&conn_id);
 
         // 0) Drop the one doomed straggler from a connection retired at disconnect time
         //    (e.g. the long-poll Receive that was in flight). This must run in ALL states,
@@ -468,12 +772,19 @@ impl ActiveSession {
                             self.reconnect_conn_id = Some(retry.get_connection_id());
                         }
                     }
+                    RunspacePoolState::Closing if self.close_conn_id == Some(conn_id) => {
+                        if let Some(retry) = reqs.first() {
+                            self.close_conn_id = Some(retry.get_connection_id());
+                        }
+                    }
                     RunspacePoolState::Disconnecting
                     | RunspacePoolState::Disconnected
-                    | RunspacePoolState::Connecting => {
+                    | RunspacePoolState::Connecting
+                    | RunspacePoolState::Closing
+                    | RunspacePoolState::Closed => {
                         warn!(
                             conn_id = conn_id.inner(),
-                            "dropping reauth retry for non-tracked traffic during disconnect/reconnect"
+                            "dropping reauth retry for non-tracked traffic during disconnect/reconnect/close"
                         );
                         // The dropped retry connection(s) won't be sent or accepted; drop
                         // their pool entries so they don't leak as Pending.
@@ -484,18 +795,41 @@ impl ActiveSession {
                     }
                     _ => {}
                 }
+                // If the original request was an ordered multi-envelope Send, follow its
+                // connection ID across the reauth retry so the next fragment still triggers.
+                if self.ordered_send_conn_id == Some(conn_id)
+                    && let Some(retry) = reqs.first()
+                {
+                    self.ordered_send_conn_id = Some(retry.get_connection_id());
+                }
                 // If the original request was a Receive, its reauth retry carries the same
                 // long-poll on a new connection — keep tracking it so a later Disconnect
                 // retires it (and its stale response can't reach normal processing).
                 if was_receive {
                     for retry in &reqs {
-                        self.outstanding_receive_conns
+                        let retry_id = retry.get_connection_id();
+                        self.outstanding_receive_conns.insert(retry_id);
+                        if was_pool_receive {
+                            self.outstanding_pool_receive_conns.insert(retry_id);
+                        }
+                    }
+                }
+                if was_command {
+                    for retry in &reqs {
+                        self.outstanding_command_conns
                             .insert(retry.get_connection_id());
                     }
                 }
                 return Ok(vec![ActiveSessionOutput::SendBack(reqs)]);
             }
         };
+
+        // Capture whether THIS response completed the in-flight ordered Send BEFORE
+        // step 4 can allocate/reuse the same idle ConnectionId for a new Send.
+        let completed_ordered_send = self.ordered_send_conn_id == Some(conn_id);
+        if completed_ordered_send {
+            self.ordered_send_conn_id = None;
+        }
 
         // Log the full decrypted response for error analysis when needed
         if xml_body.contains("<s:Fault") || xml_body.contains("HTTP 5") || xml_body.len() < 500 {
@@ -529,6 +863,16 @@ impl ActiveSession {
             crate::runspace_pool::RunspacePoolState::Connecting => {
                 return self.accept_response_while_connecting(&xml_body, conn_id);
             }
+            crate::runspace_pool::RunspacePoolState::Closing => {
+                return self.accept_response_while_closing(&xml_body, conn_id);
+            }
+            crate::runspace_pool::RunspacePoolState::Closed => {
+                warn!(
+                    body_length = xml_body.len(),
+                    "dropping server traffic while runspace pool is closed"
+                );
+                return Ok(vec![ActiveSessionOutput::Ignore]);
+            }
             _ => {}
         }
 
@@ -549,20 +893,22 @@ impl ActiveSession {
                     info!(streams = ?desired_streams, "deferring receive to session loop");
                     outs.push(ActiveSessionOutput::PendingReceive { desired_streams });
                 }
+                AcceptResponsResult::SendOnly { send_xmls } => {
+                    info!(
+                        envelope_count = send_xmls.len(),
+                        "queued send-only (deferred Command invoke)"
+                    );
+                    outs.push(self.enqueue_send_sequence(send_xmls, None)?);
+                }
                 AcceptResponsResult::SendThenReceive {
-                    send_xml,
+                    send_xmls,
                     desired_streams,
                 } => {
                     info!(
-                        send_xml_length = send_xml.len(),
-                        "queued send-then-receive (key exchange / control)"
+                        envelope_count = send_xmls.len(),
+                        "queued send-then-receive (key exchange / control / overflow fragments)"
                     );
-                    let ts_send = self.connection_pool.send(&send_xml)?;
-
-                    outs.push(ActiveSessionOutput::SendAndThenReceive {
-                        send_request: ts_send,
-                        then_receive_streams: desired_streams,
-                    });
+                    outs.push(self.enqueue_send_sequence(send_xmls, Some(desired_streams))?);
                 }
                 AcceptResponsResult::PipelineCreated(pipeline) => {
                     outs.push(ActiveSessionOutput::UserEvent(UserEvent::PipelineCreated {
@@ -602,7 +948,29 @@ impl ActiveSession {
                         record,
                     }));
                 }
+                AcceptResponsResult::RunspaceAvailability(avail) => {
+                    outs.push(ActiveSessionOutput::RunspaceAvailability(avail));
+                }
+                AcceptResponsResult::PsrpUserEvent(ev) => {
+                    outs.push(ActiveSessionOutput::PsrpUserEvent(ev));
+                }
             }
+        }
+
+        // 5) If this response completed an envelope in an ordered multi-envelope Send
+        //    sequence, advance to the next envelope (and emit any trailing Receive).
+        if completed_ordered_send && self.ordered_send_conn_id.is_none() {
+            outs.extend(self.advance_ordered_sends()?);
+        }
+
+        // 6) If a Disconnect was deferred waiting for Commands/Sends to settle, fire it now.
+        if self.disconnect_requested_after_sends
+            && self.ordered_send_conn_id.is_none()
+            && self.pending_ordered_sends.is_empty()
+            && self.outstanding_command_conns.is_empty()
+        {
+            self.disconnect_requested_after_sends = false;
+            outs.push(self.begin_disconnect()?);
         }
 
         outs.sort();
@@ -620,8 +988,13 @@ impl ActiveSession {
     pub fn handle_transport_error(&mut self, conn_id: ConnectionId) -> TransportErrorDisposition {
         use crate::runspace_pool::RunspacePoolState;
 
-        // The failed request completed; if it was a Receive, drop it from the tracked set.
+        // The failed request completed; drop any Receive/Command/ordered-Send tracking.
         self.outstanding_receive_conns.remove(&conn_id);
+        self.outstanding_pool_receive_conns.remove(&conn_id);
+        self.outstanding_command_conns.remove(&conn_id);
+        if self.ordered_send_conn_id == Some(conn_id) {
+            self.ordered_send_conn_id = None;
+        }
 
         // A doomed straggler from a connection retired at disconnect time (e.g. the dying
         // long-poll Receive) is tolerated in any state, including after a reconnect has
@@ -673,6 +1046,23 @@ impl ActiveSession {
                 );
                 TransportErrorDisposition::Tolerated
             }
+            RunspacePoolState::Closing if self.close_conn_id == Some(conn_id) => {
+                self.close_conn_id = None;
+                self.runspace_pool.mark_closed();
+                warn!(
+                    conn_id = conn_id.inner(),
+                    "transport error on the Close (Delete) connection; marking runspace pool Closed"
+                );
+                TransportErrorDisposition::CloseFailed
+            }
+            state @ (RunspacePoolState::Closing | RunspacePoolState::Closed) => {
+                warn!(
+                    conn_id = conn_id.inner(),
+                    ?state,
+                    "tolerating transport error on dying connection during close"
+                );
+                TransportErrorDisposition::Tolerated
+            }
             state => {
                 error!(
                     conn_id = conn_id.inner(),
@@ -718,10 +1108,10 @@ impl ActiveSession {
             return Ok(vec![ActiveSessionOutput::Ignore]);
         }
 
-        match self.runspace_pool.accept_disconnect_response(xml_body) {
+        let mut outs = match self.runspace_pool.accept_disconnect_response(xml_body) {
             Ok(()) => {
                 self.disconnect_conn_id = None;
-                Ok(vec![ActiveSessionOutput::OperationSuccess])
+                vec![ActiveSessionOutput::OperationSuccess]
             }
             Err(PwshCoreError::InvalidResponse(reason)) => {
                 // The Disconnect request itself received the wrong shape of response:
@@ -735,10 +1125,13 @@ impl ActiveSession {
                     conn_id = conn_id.inner(),
                     "Disconnect request returned an invalid response; reverting runspace pool to Opened"
                 );
-                // Pool is Opened again but the pre-disconnect Receive was retired; re-arm.
-                Ok(vec![ActiveSessionOutput::PendingReceive {
-                    desired_streams: self.runspace_pool.compute_active_desired_streams(),
-                }])
+                if self.close_requested_after_transition {
+                    Vec::new()
+                } else {
+                    vec![ActiveSessionOutput::PendingReceive {
+                        desired_streams: self.runspace_pool.compute_active_desired_streams(),
+                    }]
+                }
             }
             Err(PwshCoreError::SoapFault { code, reason }) => {
                 // The Disconnect request faulted: revert the pool to Opened. The session
@@ -752,13 +1145,21 @@ impl ActiveSession {
                     conn_id = conn_id.inner(),
                     "Disconnect request faulted; reverting runspace pool to Opened"
                 );
-                // Pool is Opened again but the pre-disconnect Receive was retired; re-arm.
-                Ok(vec![ActiveSessionOutput::PendingReceive {
-                    desired_streams: self.runspace_pool.compute_active_desired_streams(),
-                }])
+                if self.close_requested_after_transition {
+                    Vec::new()
+                } else {
+                    vec![ActiveSessionOutput::PendingReceive {
+                        desired_streams: self.runspace_pool.compute_active_desired_streams(),
+                    }]
+                }
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+
+        if let Some(close_out) = self.take_deferred_close()? {
+            outs.push(close_out);
         }
+        Ok(outs)
     }
 
     /// Handle a server response that arrives while a Reconnect is in flight.
@@ -786,18 +1187,22 @@ impl ActiveSession {
             return Ok(vec![ActiveSessionOutput::Ignore]);
         }
 
-        match self.runspace_pool.accept_reconnect_response(xml_body) {
+        let mut outs = match self.runspace_pool.accept_reconnect_response(xml_body) {
             Ok(()) => {
                 self.reconnect_conn_id = None;
-                // The pre-disconnect Receive is gone; schedule a fresh Receive covering
-                // surviving pipelines (plus the pool stream when none) so the session loop
-                // resumes the receive loop.
-                Ok(vec![
-                    ActiveSessionOutput::OperationSuccess,
-                    ActiveSessionOutput::PendingReceive {
-                        desired_streams: self.runspace_pool.compute_active_desired_streams(),
-                    },
-                ])
+                if self.close_requested_after_transition {
+                    vec![ActiveSessionOutput::OperationSuccess]
+                } else {
+                    // The pre-disconnect Receive is gone; schedule a fresh Receive covering
+                    // surviving pipelines (plus the pool stream when none) so the session loop
+                    // resumes the receive loop.
+                    vec![
+                        ActiveSessionOutput::OperationSuccess,
+                        ActiveSessionOutput::PendingReceive {
+                            desired_streams: self.runspace_pool.compute_active_desired_streams(),
+                        },
+                    ]
+                }
             }
             Err(PwshCoreError::InvalidResponse(reason)) => {
                 // The Reconnect request itself received the wrong shape of response: revert
@@ -811,7 +1216,7 @@ impl ActiveSession {
                     conn_id = conn_id.inner(),
                     "Reconnect request returned an invalid response; reverting runspace pool to Disconnected"
                 );
-                Ok(vec![ActiveSessionOutput::Ignore])
+                vec![ActiveSessionOutput::Ignore]
             }
             Err(PwshCoreError::SoapFault { code, reason }) => {
                 // The Reconnect request faulted (e.g. the shell is gone): revert to
@@ -825,9 +1230,113 @@ impl ActiveSession {
                     conn_id = conn_id.inner(),
                     "Reconnect request faulted; reverting runspace pool to Disconnected"
                 );
-                Ok(vec![ActiveSessionOutput::Ignore])
+                vec![ActiveSessionOutput::Ignore]
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+
+        if let Some(close_out) = self.take_deferred_close()? {
+            outs.push(close_out);
+        }
+        Ok(outs)
+    }
+
+    /// Initiate MS-WSMV Disconnect and retire in-flight Receive connections.
+    fn begin_disconnect(&mut self) -> Result<ActiveSessionOutput, crate::PwshCoreError> {
+        let disconnect_xml = match self.runspace_pool.fire_disconnect() {
+            Ok(xml) => xml,
+            Err(e @ PwshCoreError::InvalidState(_)) => {
+                warn!(error = %e, "ignoring mistimed Disconnect operation");
+                return Ok(ActiveSessionOutput::Ignore);
+            }
+            Err(e) => return Err(e),
+        };
+        let ts_send = self.connection_pool.send(&disconnect_xml)?;
+        self.disconnect_conn_id = Some(ts_send.get_connection_id());
+        self.outstanding_pool_receive_conns.clear();
+        let doomed: Vec<ConnectionId> = self.outstanding_receive_conns.drain().collect();
+        self.retire_connections(doomed);
+        Ok(ActiveSessionOutput::SendBack(vec![ts_send]))
+    }
+
+    /// Initiate WS-Transfer `Delete` for the pool's shell and retire in-flight Receives.
+    fn begin_close(&mut self) -> Result<ActiveSessionOutput, crate::PwshCoreError> {
+        self.disconnect_requested_after_sends = false;
+        let delete_xml = self.runspace_pool.fire_close()?;
+        let ts_send = self.connection_pool.send(&delete_xml)?;
+        self.close_conn_id = Some(ts_send.get_connection_id());
+        self.ordered_send_conn_id = None;
+        self.pending_ordered_sends.clear();
+        self.outstanding_command_conns.clear();
+        self.outstanding_pool_receive_conns.clear();
+        let doomed: Vec<ConnectionId> = self.outstanding_receive_conns.drain().collect();
+        self.retire_connections(doomed);
+        Ok(ActiveSessionOutput::SendBack(vec![ts_send]))
+    }
+
+    /// If a `UserOperation::Close` was deferred while a Disconnect or Reconnect
+    /// was in flight, fire the WS-Transfer `Delete` now that the transition settled.
+    pub fn take_deferred_close(
+        &mut self,
+    ) -> Result<Option<ActiveSessionOutput>, crate::PwshCoreError> {
+        if !self.close_requested_after_transition {
+            return Ok(None);
+        }
+        self.close_requested_after_transition = false;
+        self.begin_close().map(Some)
+    }
+
+    /// Handle a server response that arrives while a Close (WS-Transfer Delete) is in flight.
+    ///
+    /// Stragglers from pre-close connections are ignored. Only the tracked close connection
+    /// completes the close. If the Delete request itself faults (other than `InvalidSelectors`,
+    /// which `accept_delete_response` treats as already closed), propagate the error text inside
+    /// `SessionClosed { error: Some(...) }` while still finalizing `Closed`.
+    fn accept_response_while_closing(
+        &mut self,
+        xml_body: &str,
+        conn_id: ConnectionId,
+    ) -> Result<Vec<ActiveSessionOutput>, crate::PwshCoreError> {
+        if self.close_conn_id != Some(conn_id) {
+            warn!(
+                conn_id = conn_id.inner(),
+                close_conn_id = self.close_conn_id.map(|id| id.inner()),
+                body_length = xml_body.len(),
+                "ignoring non-close traffic while closing (expected in-flight Receive teardown)"
+            );
+            return Ok(vec![ActiveSessionOutput::Ignore]);
+        }
+
+        self.close_conn_id = None;
+        match self.runspace_pool.accept_delete_response(xml_body) {
+            Ok(()) => Ok(vec![ActiveSessionOutput::SessionClosed { error: None }]),
+            Err(PwshCoreError::SoapFault { code, reason }) => {
+                warn!(
+                    %code,
+                    %reason,
+                    conn_id = conn_id.inner(),
+                    "Delete request faulted; marking runspace pool Closed and surfacing error"
+                );
+                self.runspace_pool.mark_closed();
+                Ok(vec![ActiveSessionOutput::SessionClosed {
+                    error: Some(format!("WS-Man Delete fault ({code}): {reason}")),
+                }])
+            }
+            Err(PwshCoreError::InvalidResponse(reason)) => {
+                warn!(
+                    reason = %reason,
+                    conn_id = conn_id.inner(),
+                    "Delete request returned unexpected response; marking runspace pool Closed and surfacing error"
+                );
+                self.runspace_pool.mark_closed();
+                Ok(vec![ActiveSessionOutput::SessionClosed {
+                    error: Some(format!("WS-Man Delete invalid response: {reason}")),
+                }])
+            }
+            Err(e) => {
+                self.runspace_pool.mark_closed();
+                Err(e)
+            }
         }
     }
 
@@ -866,21 +1375,14 @@ impl ActiveSession {
             .method_exception_opt(error)
             .build();
 
-        // 1) Fragment to XML
-        let send_xml = self
+        // 1) Fragment into MaxEnvelopeSize-bounded SOAP XML envelopes
+        let send_xmls = self
             .runspace_pool
             .send_pipeline_host_response(command_id, &host_resp)?;
-        info!(send_xml_length = send_xml.len(), "built host response XML");
-        info!(unencrypted_host_response_xml = %send_xml, "outgoing unencrypted pipeline host response SOAP");
+        info!(envelope_count = send_xmls.len(), "built host response XML");
 
-        // 2) Send, then receive for this pipeline's streams
-        let ts_send = self.connection_pool.send(&send_xml)?;
-        info!(send_request = ?ts_send, "queued host response send-then-receive");
-
-        Ok(ActiveSessionOutput::SendAndThenReceive {
-            send_request: ts_send,
-            then_receive_streams: DesiredStream::pipeline_streams(command_id),
-        })
+        // 2) Send (sequentially if multi-envelope), then receive for this pipeline's streams
+        self.enqueue_send_sequence(send_xmls, Some(DesiredStream::pipeline_streams(command_id)))
     }
 
     /// Build + send a runspace-pool host response, then queue a receive for pool streams.
@@ -917,23 +1419,126 @@ impl ActiveSession {
             .method_exception_opt(error)
             .build();
 
-        // 1) Fragment to XML
-        let send_xml = self
+        // 1) Fragment into MaxEnvelopeSize-bounded SOAP XML envelopes
+        let send_xmls = self
             .runspace_pool
             .send_runspace_pool_host_response(&host_resp)?;
         info!(
-            send_xml_length = send_xml.len(),
+            envelope_count = send_xmls.len(),
             "built pool host response XML"
         );
-        info!(unencrypted_pool_host_response_xml = %send_xml, "outgoing unencrypted pool host response SOAP");
 
-        // 2) Send, then receive for pool streams
-        let ts_send = self.connection_pool.send(&send_xml)?;
-        info!(send_request = ?ts_send, "queued pool host response send-then-receive");
+        // 2) Send (sequentially if multi-envelope), then receive for pool streams
+        self.enqueue_send_sequence(send_xmls, Some(DesiredStream::runspace_pool_streams()))
+    }
 
-        Ok(ActiveSessionOutput::SendAndThenReceive {
-            send_request: ts_send,
-            then_receive_streams: DesiredStream::runspace_pool_streams(),
-        })
+    /// Enqueue zero or more ordered WS-Man `Send` batches produced by a single
+    /// client operation (e.g., flushed pipeline inputs plus an optional key-exchange send).
+    fn enqueue_many_send_sequences(
+        &mut self,
+        batches: Vec<(Vec<String>, Option<Vec<DesiredStream>>)>,
+    ) -> Result<ActiveSessionOutput, crate::PwshCoreError> {
+        if batches.is_empty() {
+            return Ok(ActiveSessionOutput::OperationSuccess);
+        }
+        let mut iter = batches.into_iter();
+        let (first_xmls, first_recv) = iter.next().expect("non-empty checked");
+        let first_out = self.enqueue_send_sequence(first_xmls, first_recv)?;
+        for (xmls, recv) in iter {
+            if !xmls.is_empty() {
+                self.pending_ordered_sends.push_back(OrderedSendBatch {
+                    envelopes: xmls.into(),
+                    then_receive: recv,
+                });
+            }
+        }
+        Ok(first_out)
+    }
+
+    /// Enqueue one or more ordered WS-Man `Send` envelopes with an optional trailing
+    /// Receive. Every dispatched envelope is tracked via `ordered_send_conn_id` until
+    /// acknowledged so consecutive sends (including single-envelope `PipelineInput` +
+    /// `EndOfPipelineInput` in parallel mode) never overtake each other.
+    fn enqueue_send_sequence(
+        &mut self,
+        mut send_xmls: Vec<String>,
+        then_receive: Option<Vec<DesiredStream>>,
+    ) -> Result<ActiveSessionOutput, crate::PwshCoreError> {
+        if send_xmls.is_empty() {
+            return Ok(then_receive
+                .map_or(ActiveSessionOutput::OperationSuccess, |desired_streams| {
+                    ActiveSessionOutput::PendingReceive { desired_streams }
+                }));
+        }
+
+        if send_xmls.len() == 1
+            && self.ordered_send_conn_id.is_none()
+            && self.pending_ordered_sends.is_empty()
+        {
+            let xml = send_xmls.remove(0);
+            let ts_send = self.connection_pool.send(&xml)?;
+            self.ordered_send_conn_id = Some(ts_send.get_connection_id());
+            return Ok(match then_receive {
+                Some(then_receive_streams) => ActiveSessionOutput::SendAndThenReceive {
+                    send_request: ts_send,
+                    then_receive_streams,
+                },
+                None => ActiveSessionOutput::SendBack(vec![ts_send]),
+            });
+        }
+
+        self.pending_ordered_sends.push_back(OrderedSendBatch {
+            envelopes: send_xmls.into(),
+            then_receive,
+        });
+
+        if self.ordered_send_conn_id.is_some() {
+            return Ok(ActiveSessionOutput::OperationSuccess);
+        }
+
+        let outs = self.advance_ordered_sends()?;
+        Ok(outs
+            .into_iter()
+            .next()
+            .unwrap_or(ActiveSessionOutput::OperationSuccess))
+    }
+
+    /// Emit the next SOAP envelope from `pending_ordered_sends` (tracking it via
+    /// `ordered_send_conn_id`), plus any trailing `PendingReceive` from batches that
+    /// just finished — continuing through finished batches so a queued subsequent
+    /// batch is never stalled.
+    fn advance_ordered_sends(&mut self) -> Result<Vec<ActiveSessionOutput>, crate::PwshCoreError> {
+        let mut outs = Vec::new();
+        while let Some(front) = self.pending_ordered_sends.front_mut() {
+            if let Some(next_xml) = front.envelopes.pop_front() {
+                let is_last_in_batch = front.envelopes.is_empty();
+                let ts_send = self.connection_pool.send(&next_xml)?;
+                self.ordered_send_conn_id = Some(ts_send.get_connection_id());
+                if is_last_in_batch {
+                    let batch = self
+                        .pending_ordered_sends
+                        .pop_front()
+                        .expect("front checked");
+                    outs.push(match batch.then_receive {
+                        Some(then_receive_streams) => ActiveSessionOutput::SendAndThenReceive {
+                            send_request: ts_send,
+                            then_receive_streams,
+                        },
+                        None => ActiveSessionOutput::SendBack(vec![ts_send]),
+                    });
+                } else {
+                    outs.push(ActiveSessionOutput::SendBack(vec![ts_send]));
+                }
+                break;
+            }
+            let finished = self
+                .pending_ordered_sends
+                .pop_front()
+                .expect("front checked");
+            if let Some(desired_streams) = finished.then_receive {
+                outs.push(ActiveSessionOutput::PendingReceive { desired_streams });
+            }
+        }
+        Ok(outs)
     }
 }

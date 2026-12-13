@@ -42,8 +42,6 @@ async fn main() -> anyhow::Result<()> {
     init_logging(args.verbose)?;
     info!("Starting WinRM PowerShell client (Async/Tokio)");
 
-    let gateway_enabled = args.gateway.is_some();
-
     // Validate gateway-specific flag combinations before any network call to the gateway.
     validate_gateway_flags(&args)?;
 
@@ -132,23 +130,27 @@ async fn main() -> anyhow::Result<()> {
             Box::pin(connection_task),
         )
     } else {
-        if args.connect_shell_id.is_some() {
-            anyhow::bail!(
-                "--connect-shell-id is not supported in serial (single-connection) mode; \
-                 add --parallel"
-            );
-        }
         info!("Using serial (single-connection) session loop");
-        let (client, host_io, session_events, task) =
-            RemoteAsyncPowershellClient::open_task_serial(config, http_client);
-        // Serial mode does not support disconnect/reconnect; provide an inert channel.
-        let (_inert_lifecycle_tx, lifecycle_events) = futures::channel::mpsc::unbounded();
+        if let Some(shell_id) = args.connect_shell_id {
+            info!(shell_id = %shell_id, "reattaching to existing disconnected shell (serial)");
+        }
+        let ironposh_async::client::OpenedSession {
+            client,
+            host_io,
+            session_events,
+            lifecycle_events,
+            connection_task,
+        } = RemoteAsyncPowershellClient::open_task_serial(
+            config,
+            args.connect_shell_id,
+            http_client,
+        );
         (
             client,
             host_io,
             session_events,
             lifecycle_events,
-            Box::pin(task),
+            Box::pin(connection_task),
         )
     };
 
@@ -299,14 +301,19 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        // Clean up. If the command completed (we saw PipelineFinished), the session
-        // loop is still alive waiting for more input — just stop it; success pays no
-        // shutdown delay. If the stream ended WITHOUT the command completing, the
-        // connection task failed and is therefore terminating: await its authoritative
-        // result. This covers failures that emit no SessionEvent (e.g. the pipeline
-        // multiplexer erroring) and avoids racing the JoinHandle. Bounded so a
-        // pathological non-terminating task cannot hang process exit.
-        if connection_error.is_none() && !command_completed {
+        // Clean up. If the command completed (we saw PipelineFinished), gracefully
+        // delete the remote WinRM shell under a bounded timeout so we don't leak
+        // orphaned wsmprovhost.exe processes on the server. If the stream ended
+        // WITHOUT the command completing, the connection task failed and is
+        // therefore terminating: await its authoritative result.
+        if command_completed {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), client.close())
+                .await
+                .is_err()
+            {
+                warn!("timed out waiting for graceful shell close (WS-Man Delete)");
+            }
+        } else if connection_error.is_none() {
             match tokio::time::timeout(std::time::Duration::from_secs(5), &mut connection_handle)
                 .await
             {
@@ -355,7 +362,7 @@ async fn main() -> anyhow::Result<()> {
             repl_control_rx,
             lifecycle_event_rx,
             repl::ReplSessionOptions {
-                disconnect_supported: args.parallel && !gateway_enabled,
+                disconnect_supported: true,
                 reattach_command_prefix,
                 reattach_credentials_hint,
             },

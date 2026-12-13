@@ -331,3 +331,21 @@ pub fn receive_response_xml(rpid: Uuid, messages: &[&dyn PsObjectWithType]) -> S
         .to_xml_string()
         .expect("serialize ReceiveResponse envelope")
 }
+
+/// Build a WS-Transfer DeleteResponse SOAP envelope (empty body, action header).
+pub fn delete_response_xml() -> String {
+    format!(
+        r#"<s:Envelope xml:lang="en-US"
+    xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+    xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+    xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd">
+    <s:Header>
+        <a:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/DeleteResponse</a:Action>
+        <a:MessageID>uuid:{message_id}</a:MessageID>
+        <a:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:To>
+    </s:Header>
+    <s:Body/>
+</s:Envelope>"#,
+        message_id = Uuid::new_v4(),
+    )
+}

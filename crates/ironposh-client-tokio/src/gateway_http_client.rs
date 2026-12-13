@@ -478,7 +478,7 @@ fn serialize_http_request(request: &HttpRequest) -> Result<Vec<u8>> {
                 buffer.extend_from_slice(text.as_bytes());
                 return Ok(buffer);
             }
-            HttpBody::Encrypted(bytes) => {
+            HttpBody::Encrypted(bytes) | HttpBody::MultiEncrypted(bytes) => {
                 buffer.extend_from_slice(format!("Content-Length: {}\r\n", bytes.len()).as_bytes());
                 buffer.extend_from_slice(b"\r\n");
                 buffer.extend_from_slice(bytes);
@@ -717,10 +717,12 @@ fn classify_body(bytes: &[u8], content_type: Option<&str>) -> Result<HttpBody> {
         );
     };
 
-    let lower = content_type.to_ascii_lowercase();
-    if lower.contains("multipart/encrypted") {
+    if HttpBody::is_encrypted_content_type(content_type) {
         Ok(HttpBody::Encrypted(bytes.to_vec()))
-    } else if lower.contains("application/soap+xml") {
+    } else if content_type
+        .to_ascii_lowercase()
+        .contains("application/soap+xml")
+    {
         let text = std::str::from_utf8(bytes).context("SOAP response was not UTF-8")?;
         Ok(HttpBody::Xml(text.to_string()))
     } else {

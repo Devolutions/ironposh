@@ -191,10 +191,7 @@ impl PowerShellRemotingMessage {
             })?,
             message_type,
             rpid: Uuid::from_bytes(rpid_bytes),
-            pid: pid_bytes
-                .iter()
-                .all(|&b| b == 0)
-                .then_some(Uuid::from_bytes(pid_bytes)),
+            pid: (!pid_bytes.iter().all(|&b| b == 0)).then_some(Uuid::from_bytes(pid_bytes)),
             data: rest,
         })
     }
@@ -346,5 +343,41 @@ impl std::fmt::Display for PowerShellFragment {
                 .collect::<Vec<String>>()
                 .join(" ")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_message_preserves_nonzero_pid_and_maps_zero_pid_to_none() {
+        let rpid = Uuid::from_u128(1);
+        let pid = Uuid::from_u128(2);
+
+        let with_pid = PowerShellRemotingMessage::new(
+            Destination::Client,
+            MessageType::PipelineOutput,
+            rpid,
+            Some(pid),
+            &PsValue::from("ok"),
+        )
+        .unwrap()
+        .pack();
+        let parsed = PowerShellRemotingMessage::parse(&mut std::io::Cursor::new(with_pid)).unwrap();
+        assert_eq!(parsed.pid, Some(pid));
+
+        let without_pid = PowerShellRemotingMessage::new(
+            Destination::Client,
+            MessageType::RunspacepoolState,
+            rpid,
+            None,
+            &PsValue::from("ok"),
+        )
+        .unwrap()
+        .pack();
+        let parsed =
+            PowerShellRemotingMessage::parse(&mut std::io::Cursor::new(without_pid)).unwrap();
+        assert_eq!(parsed.pid, None);
     }
 }

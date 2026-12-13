@@ -412,9 +412,7 @@ fn fault_on_other_connection_while_disconnecting_is_tolerated() {
     let out = session
         .accept_client_operation(UserOperation::InvokeWithSpec {
             uuid: uuid::Uuid::new_v4(),
-            spec: PipelineSpec {
-                commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
-            },
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("Get-Date".to_owned())]),
         })
         .expect("invoke pipeline");
     let ActiveSessionOutput::SendBack(reqs) = out else {
@@ -529,9 +527,7 @@ fn reconnect_resumes_active_pipeline_streams() {
     let out = session
         .accept_client_operation(UserOperation::InvokeWithSpec {
             uuid: pipeline_id,
-            spec: PipelineSpec {
-                commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
-            },
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("Get-Date".to_owned())]),
         })
         .expect("invoke pipeline");
     assert!(
@@ -601,9 +597,7 @@ fn reconnect_ignores_stale_traffic_before_real_response() {
     let out = session
         .accept_client_operation(UserOperation::InvokeWithSpec {
             uuid: uuid::Uuid::new_v4(),
-            spec: PipelineSpec {
-                commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
-            },
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("Get-Date".to_owned())]),
         })
         .expect("invoke pipeline");
     let ActiveSessionOutput::SendBack(reqs) = out else {
@@ -712,9 +706,7 @@ fn invoke_while_disconnected_emits_terminal_pipeline_finished() {
     let out = session
         .accept_client_operation(UserOperation::InvokeWithSpec {
             uuid,
-            spec: PipelineSpec {
-                commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
-            },
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("Get-Date".to_owned())]),
         })
         .expect("invoke while disconnected must be non-fatal");
     match out {
@@ -745,9 +737,7 @@ fn straggler_from_retired_connection_is_ignored_even_when_opened() {
     let out = session
         .accept_client_operation(UserOperation::InvokeWithSpec {
             uuid: uuid::Uuid::new_v4(),
-            spec: PipelineSpec {
-                commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
-            },
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("Get-Date".to_owned())]),
         })
         .expect("invoke");
     let ActiveSessionOutput::SendBack(reqs) = out else {
@@ -786,9 +776,7 @@ fn straggler_from_retired_connection_is_ignored_even_when_opened() {
     let out = session
         .accept_client_operation(UserOperation::InvokeWithSpec {
             uuid: fresh,
-            spec: PipelineSpec {
-                commands: vec![PipelineCommand::new_script("Get-Date".to_owned())],
-            },
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("Get-Date".to_owned())]),
         })
         .expect("invoke");
     let ActiveSessionOutput::SendBack(reqs) = out else {
@@ -1156,4 +1144,234 @@ fn handshake_reaches_connected() {
             panic!("expected Connected, got {}", other.name())
         }
     }
+}
+
+/// PipelineInput and EndOfPipelineInput issued immediately after InvokeWithSpec
+/// must wait until CommandResponse, then flush strictly one-by-one in FIFO order
+/// without overtaking each other.
+#[test]
+fn pipeline_input_and_end_input_wait_for_command_response_and_stay_ordered() {
+    use ironposh_client_core::connector::{ActiveSessionOutput, UserOperation};
+    use ironposh_client_core::pipeline::{PipelineCommand, PipelineSpec};
+    use ironposh_client_core::powershell::PipelineHandle;
+    use ironposh_psrp::PsValue;
+
+    let mut session = establish_active_session();
+    let pipeline_id = uuid::Uuid::new_v4();
+    let handle = PipelineHandle::new(pipeline_id);
+
+    // 1. Invoke pipeline (Command sent, CommandResponse not yet received).
+    let invoke_out = session
+        .accept_client_operation(UserOperation::InvokeWithSpec {
+            uuid: pipeline_id,
+            spec: PipelineSpec::new(vec![PipelineCommand::new_script("$input".to_owned())])
+                .with_input(),
+        })
+        .expect("invoke");
+    let ActiveSessionOutput::SendBack(cmd_requests) = invoke_out else {
+        panic!("expected SendBack for Command, got {invoke_out:?}");
+    };
+    let (_cmd_req, cmd_conn) = support::expect_just_send(cmd_requests.into_iter().next().unwrap());
+
+    // 2. Immediately send input + end-input before CommandResponse: must be queued, not sent.
+    let queued_input = session
+        .accept_client_operation(UserOperation::SendPipelineInput {
+            pipeline: PipelineHandle::new(pipeline_id),
+            value: PsValue::from("item-1"),
+        })
+        .expect("queue input");
+    assert!(
+        matches!(queued_input, ActiveSessionOutput::OperationSuccess),
+        "input before CommandResponse must wait, got {queued_input:?}"
+    );
+    let queued_end = session
+        .accept_client_operation(UserOperation::EndPipelineInput { pipeline: handle })
+        .expect("queue end-input");
+    assert!(
+        matches!(queued_end, ActiveSessionOutput::OperationSuccess),
+        "end-input before CommandResponse must wait, got {queued_end:?}"
+    );
+
+    // 3. Deliver CommandResponse -> first Send envelope (PipelineInput) is emitted,
+    //    NOT EndOfPipelineInput concurrently.
+    let cmd_outputs = session
+        .accept_server_response(support::xml_response(
+            cmd_conn,
+            support::command_response_xml(pipeline_id),
+        ))
+        .expect("accept CommandResponse");
+    let first_send = cmd_outputs
+        .into_iter()
+        .find_map(|o| match o {
+            ActiveSessionOutput::SendBack(mut send_list) => Some(send_list.remove(0)),
+            _ => None,
+        })
+        .expect("first ordered Send (PipelineInput) must start on CommandResponse");
+    let (first_http, send1_conn) = support::expect_just_send(first_send);
+    let body1 = first_http.body.unwrap().as_str().unwrap().to_owned();
+    assert!(
+        body1.contains("windows/shell/Send"),
+        "expected WS-Man Send, got: {body1}"
+    );
+
+    // 4. Acknowledge Send #1 -> Send #2 (EndOfPipelineInput) is now emitted with trailing Receive.
+    let send_resp = shell_op_response_xml("SendResponse", "<rsp:SendResponse/>");
+    let ack_outputs = session
+        .accept_server_response(support::xml_response(send1_conn, send_resp))
+        .expect("accept SendResponse #1");
+    let second_send = ack_outputs
+        .into_iter()
+        .find_map(|o| match o {
+            ActiveSessionOutput::SendAndThenReceive { send_request, .. } => Some(send_request),
+            _ => None,
+        })
+        .expect("second ordered Send (EndOfPipelineInput) must emit after SendResponse #1");
+    let (second_http, _send2_conn) = support::expect_just_send(second_send);
+    let body2 = second_http.body.unwrap().as_str().unwrap().to_owned();
+    assert!(
+        body2.contains("windows/shell/Send"),
+        "expected WS-Man Send #2, got: {body2}"
+    );
+}
+
+/// Close sent during Disconnecting must wait for DisconnectResponse and then
+/// immediately fire WS-Man Delete; non-InvalidSelectors Delete faults must surface
+/// an error in SessionClosed, while InvalidSelectors is treated as clean close.
+#[test]
+fn close_during_disconnect_fires_delete_after_settlement_and_propagates_faults() {
+    use ironposh_client_core::connector::{ActiveSessionOutput, UserOperation};
+    use ironposh_client_core::runspace_pool::RunspacePoolState;
+
+    let mut session = establish_active_session();
+
+    let ActiveSessionOutput::SendBack(reqs) = session
+        .accept_client_operation(UserOperation::Disconnect)
+        .expect("disconnect")
+    else {
+        panic!("expected Disconnect SendBack");
+    };
+    let (_req, disc_conn) = support::expect_just_send(reqs.into_iter().next().unwrap());
+    assert_eq!(
+        session.runspace_pool_state(),
+        RunspacePoolState::Disconnecting
+    );
+
+    // Request Close while Disconnecting -> deferred, not dropped.
+    let close_out = session
+        .accept_client_operation(UserOperation::Close)
+        .expect("defer close");
+    assert!(matches!(close_out, ActiveSessionOutput::OperationSuccess));
+
+    // Disconnect settles -> Close immediately emits WS-Man Delete.
+    let outs = session
+        .accept_server_response(support::xml_response(
+            disc_conn,
+            shell_op_response_xml("DisconnectResponse", "<rsp:DisconnectResponse/>"),
+        ))
+        .expect("accept DisconnectResponse");
+    assert_eq!(session.runspace_pool_state(), RunspacePoolState::Closing);
+    let delete_req = outs
+        .into_iter()
+        .find_map(|o| match o {
+            ActiveSessionOutput::SendBack(mut reqs) => Some(reqs.remove(0)),
+            _ => None,
+        })
+        .expect("deferred Close must fire WS-Man Delete once Disconnect settles");
+    let (req, del_conn) = support::expect_just_send(delete_req);
+    assert!(
+        req.body
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("transfer/Delete")
+    );
+
+    // A real SOAP fault on Delete must surface an error in SessionClosed.
+    let outs = session
+        .accept_server_response(support::xml_response(del_conn, FAULT_ENVELOPE.to_owned()))
+        .expect("accept faulted Delete");
+    assert_eq!(session.runspace_pool_state(), RunspacePoolState::Closed);
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, ActiveSessionOutput::SessionClosed { error: Some(_) })),
+        "non-InvalidSelectors Delete fault must surface error, got: {outs:?}"
+    );
+}
+
+/// Pool-management calls issued while Disconnected must immediately produce
+/// PoolControlRejected so callers never hang on an unresolved waiter.
+#[test]
+fn pool_control_calls_reject_immediately_when_disconnected() {
+    use ironposh_client_core::connector::{ActiveSessionOutput, UserOperation};
+
+    let mut session = establish_active_session();
+    let ActiveSessionOutput::SendBack(reqs) = session
+        .accept_client_operation(UserOperation::Disconnect)
+        .expect("disconnect")
+    else {
+        panic!("expected Disconnect SendBack");
+    };
+    let (_req, disc_conn) = support::expect_just_send(reqs.into_iter().next().unwrap());
+    session
+        .accept_server_response(support::xml_response(
+            disc_conn,
+            shell_op_response_xml("DisconnectResponse", "<rsp:DisconnectResponse/>"),
+        ))
+        .expect("accept DisconnectResponse");
+
+    let out = session
+        .accept_client_operation(UserOperation::GetAvailableRunspaces { call_id: 77 })
+        .expect("get available while disconnected");
+    assert!(
+        matches!(
+            out,
+            ActiveSessionOutput::PoolControlRejected { call_id: 77, .. }
+        ),
+        "expected PoolControlRejected for call_id 77, got: {out:?}"
+    );
+}
+
+/// Cancelling a deferred secure-string pipeline before key exchange completes
+/// must remove it immediately and emit PipelineFinished so it never launches later.
+#[test]
+fn kill_cancels_deferred_secure_string_invoke() {
+    use ironposh_client_core::connector::active_session::UserEvent;
+    use ironposh_client_core::connector::{ActiveSessionOutput, UserOperation};
+    use ironposh_client_core::pipeline::{Parameter, PipelineCommand, PipelineSpec};
+    use ironposh_client_core::powershell::PipelineHandle;
+    use ironposh_psrp::{PsPrimitiveValue, PsValue};
+
+    let mut session = establish_active_session();
+    let pipeline_id = uuid::Uuid::new_v4();
+    let secret = PsValue::Primitive(PsPrimitiveValue::SecureString(vec![1, 0, 2, 0]));
+    let cmd =
+        PipelineCommand::new_command("Test-Secret".to_owned()).with_parameter(Parameter::Named {
+            name: "Secret".to_owned(),
+            value: secret,
+        });
+
+    let invoke_out = session
+        .accept_client_operation(UserOperation::InvokeWithSpec {
+            uuid: pipeline_id,
+            spec: PipelineSpec::new(vec![cmd]),
+        })
+        .expect("defer invoke for key exchange");
+    assert!(matches!(
+        invoke_out,
+        ActiveSessionOutput::SendAndThenReceive { .. }
+    ));
+
+    let kill_out = session
+        .accept_client_operation(UserOperation::KillPipeline {
+            pipeline: PipelineHandle::new(pipeline_id),
+        })
+        .expect("kill deferred invoke");
+    assert!(
+        matches!(
+            kill_out,
+            ActiveSessionOutput::UserEvent(UserEvent::PipelineFinished { ref pipeline })
+                if pipeline.id() == pipeline_id
+        ),
+        "killing a deferred secure invoke must emit PipelineFinished, got: {kill_out:?}"
+    );
 }
