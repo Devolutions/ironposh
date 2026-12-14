@@ -15,7 +15,7 @@ wasm_bindgen_test_configure!(run_in_browser);
 fn security_check_allows_sspi_sealed_tcp_over_plain_gateway() {
     let cfg = test_config("ws://localhost:7171", GatewayTransport::Tcp, None);
 
-    assert!(cfg.check_security().is_empty());
+    assert_eq!(cfg.check_security(), []);
     assert_eq!(WasmPowerShellClient::check_security(&cfg).length(), 0);
 }
 
@@ -55,5 +55,6 @@ fn test_config(
         raw_ui_enabled: Some(true),
         force_insecure,
         configuration_name: None,
+        connect_shell_id: None,
     }
 }

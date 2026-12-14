@@ -238,7 +238,7 @@ async fn run_script_and_forward_nested(
     repl_control_rx: &mut Receiver<ReplControl>,
 ) -> anyhow::Result<()> {
     info!(command = %cmd, "Sending command to PowerShell (nested)");
-    let stream = client.send_script(cmd).await?;
+    let stream = client.send_nested_script(cmd).await?;
     let mut stream = stream.boxed();
     let mut pipeline: Option<ironposh_client_core::powershell::PipelineHandle> = None;
 
@@ -1646,6 +1646,16 @@ async fn run_repl_loop(
                 }
             }
         }
+    }
+
+    // Gracefully delete the remote shell on normal exit (skip if the user explicitly
+    // disconnected so the remote shell remains available for reattach).
+    if !disconnected
+        && tokio::time::timeout(std::time::Duration::from_secs(5), client.close())
+            .await
+            .is_err()
+    {
+        warn!("timed out waiting for graceful shell close (WS-Man Delete) on REPL exit");
     }
 
     Ok(())

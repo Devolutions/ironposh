@@ -17,6 +17,7 @@ pub mod remote_host_method_id;
 pub mod runspace_pool_host_call;
 pub mod runspace_pool_host_response;
 pub mod runspace_pool_init_data;
+pub mod runspace_pool_management;
 pub mod runspace_pool_state;
 pub mod session_capability;
 
@@ -39,6 +40,7 @@ pub use remote_host_method_id::*;
 pub use runspace_pool_host_call::*;
 pub use runspace_pool_host_response::*;
 pub use runspace_pool_init_data::*;
+pub use runspace_pool_management::*;
 pub use runspace_pool_state::*;
 pub use session_capability::*;
 

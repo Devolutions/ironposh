@@ -19,9 +19,35 @@ pub struct PipelineCommand {
 }
 
 /// Represents a pipeline specification at the API boundary
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineSpec {
     pub commands: Vec<PipelineCommand>,
+    /// Whether this pipeline runs nested inside an already-running pipeline
+    /// (e.g. inside `EnterNestedPrompt` / debugger prompt).
+    pub is_nested: bool,
+    /// Whether the caller will stream `PipelineInput` objects followed by
+    /// `EndOfPipelineInput` (controls `CreatePipeline::no_input`).
+    pub has_input: bool,
+}
+
+impl PipelineSpec {
+    pub fn new(commands: Vec<PipelineCommand>) -> Self {
+        Self {
+            commands,
+            is_nested: false,
+            has_input: false,
+        }
+    }
+
+    pub fn with_nested(mut self) -> Self {
+        self.is_nested = true;
+        self
+    }
+
+    pub fn with_input(mut self) -> Self {
+        self.has_input = true;
+        self
+    }
 }
 
 impl PipelineCommand {
@@ -75,7 +101,16 @@ pub struct ExecutionResult {
 pub struct Pipeline {
     state: PsInvocationState,
     pub(crate) commands: Vec<PipelineCommand>,
+    pub(crate) is_nested: bool,
+    pub(crate) has_input: bool,
+    /// `true` once `CommandResponse` has been received from WinRM and the server
+    /// knows about this `CommandId` (so `Send(CommandId=...)` is safe to issue).
+    ready_for_input: bool,
     pub(crate) results: ExecutionResult,
+    /// Base64-encoded overflow PSRP fragments of an oversized `CreatePipeline` message
+    /// that did not fit in the initial WS-Man `Command` envelope and must be sent via
+    /// sequential WS-Man `Send` requests once `CommandResponse` arrives.
+    pending_create_fragments: Vec<String>,
 }
 
 impl Pipeline {
@@ -83,8 +118,48 @@ impl Pipeline {
         Self {
             state: PsInvocationState::NotStarted,
             commands: Vec::new(),
+            is_nested: false,
+            has_input: false,
+            ready_for_input: false,
             results: ExecutionResult::default(),
+            pending_create_fragments: Vec::new(),
         }
+    }
+
+    pub(crate) fn is_ready_for_input(&self) -> bool {
+        self.ready_for_input
+    }
+
+    pub(crate) fn mark_ready_for_input(&mut self) {
+        self.ready_for_input = true;
+    }
+
+    pub(crate) fn is_nested(&self) -> bool {
+        self.is_nested
+    }
+
+    pub(crate) fn set_nested(&mut self, is_nested: bool) {
+        self.is_nested = is_nested;
+    }
+
+    pub(crate) fn has_input(&self) -> bool {
+        self.has_input
+    }
+
+    pub(crate) fn set_has_input(&mut self, has_input: bool) {
+        self.has_input = has_input;
+    }
+
+    pub(crate) fn set_pending_create_fragments(&mut self, fragments: Vec<String>) {
+        self.pending_create_fragments = fragments;
+    }
+
+    pub(crate) fn has_pending_create_fragments(&self) -> bool {
+        !self.pending_create_fragments.is_empty()
+    }
+
+    pub(crate) fn take_pending_create_fragments(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_create_fragments)
     }
 
     pub(crate) fn add_information_record(&mut self, record: ironposh_psrp::InformationRecord) {
@@ -155,7 +230,7 @@ impl Pipeline {
             .collect();
 
         ironposh_psrp::messages::create_pipeline::PowerShellPipeline::builder()
-            .is_nested(false)
+            .is_nested(self.is_nested)
             .redirect_shell_error_output_pipe(true)
             .cmds(protocol_commands)
             .build()

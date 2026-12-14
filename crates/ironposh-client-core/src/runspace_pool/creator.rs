@@ -46,6 +46,15 @@ pub struct RunspacePoolCreator {
     pipelines: HashMap<uuid::Uuid, Pipeline>,
 }
 
+/// Compute the maximum raw PSRP fragment size (in bytes, including the 21-byte
+/// fragment header) that safely fits inside a single WS-Man SOAP envelope after
+/// base64 expansion (4/3) and SOAP XML overhead.
+pub(crate) fn max_psrp_fragment_bytes_for_envelope(max_envelope_size: u32) -> usize {
+    const SOAP_ENVELOPE_OVERHEAD: usize = 4096;
+    let xml_budget = (max_envelope_size as usize).saturating_sub(SOAP_ENVELOPE_OVERHEAD);
+    ((xml_budget / 4) * 3).max(512)
+}
+
 impl RunspacePoolCreator {
     pub fn into_runspace_pool(self, connection: Arc<WsMan>) -> RunspacePool {
         let shell = WinRunspace::builder()
@@ -88,7 +97,9 @@ impl RunspacePoolCreator {
             apartment_state: self.apartment_state,
             host_info: self.host_info,
             application_arguments: self.application_arguments,
-            fragmenter: Fragmenter::new(connection.max_envelope_size() as usize),
+            fragmenter: Fragmenter::new(max_psrp_fragment_bytes_for_envelope(
+                connection.max_envelope_size(),
+            )),
             connection,
             shell,
             defragmenter: self.defragmenter,
@@ -99,6 +110,8 @@ impl RunspacePoolCreator {
             key_exchange: None,
             psrp_key_exchange_pending: false,
             pending_host_calls: std::collections::VecDeque::new(),
+            pending_secure_invokes: std::collections::VecDeque::new(),
+            pending_pipeline_inputs: HashMap::new(),
         }
     }
 }

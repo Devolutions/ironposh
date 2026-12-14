@@ -12,8 +12,10 @@ mod session_serial;
 // Public API
 pub mod client;
 
-// Re-export the main client
+// Re-export the main client and shell discovery helper
 pub use client::RemoteAsyncPowershellClient;
+pub use connection::enumerate_shells;
+pub use ironposh_client_core::connector::RemoteShellInfo;
 
 /// Session lifecycle events
 #[derive(Debug, Clone)]
@@ -26,6 +28,8 @@ pub enum SessionEvent {
     ActiveSessionStarted,
     /// Active session loop has ended normally
     ActiveSessionEnded,
+    /// Server-forwarded PowerShell engine `USER_EVENT` (MS-PSRP §2.2.2.9)
+    PsrpUserEvent(Box<ironposh_psrp::PsrpUserEvent>),
     /// An error occurred during connection or session
     Error(String),
     /// Session has been closed

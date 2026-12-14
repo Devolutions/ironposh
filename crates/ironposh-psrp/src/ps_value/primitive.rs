@@ -1,9 +1,9 @@
-use std::fmt::Display;
+use std::fmt::{Debug, Display};
 
 use serde::{Deserialize, Serialize};
 
 ///  https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/c8c85974-ffd7-4455-84a8-e49016c20683
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PsPrimitiveValue {
     Str(String),
     Bool(bool),
@@ -31,6 +31,37 @@ pub enum PsPrimitiveValue {
     Uri(String),
     ScriptBlock(String),
     Xml(String),
+}
+
+impl Debug for PsPrimitiveValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Str(v) => f.debug_tuple("Str").field(v).finish(),
+            Self::Bool(v) => f.debug_tuple("Bool").field(v).finish(),
+            Self::I32(v) => f.debug_tuple("I32").field(v).finish(),
+            Self::U32(v) => f.debug_tuple("U32").field(v).finish(),
+            Self::I64(v) => f.debug_tuple("I64").field(v).finish(),
+            Self::U64(v) => f.debug_tuple("U64").field(v).finish(),
+            Self::Guid(v) => f.debug_tuple("Guid").field(v).finish(),
+            Self::Char(v) => f.debug_tuple("Char").field(v).finish(),
+            Self::Nil => f.write_str("Nil"),
+            Self::Bytes(v) => f.debug_tuple("Bytes").field(v).finish(),
+            Self::SecureString(b) => write!(f, "SecureString(<{} bytes redacted>)", b.len()),
+            Self::Version(v) => f.debug_tuple("Version").field(v).finish(),
+            Self::DateTime(v) => f.debug_tuple("DateTime").field(v).finish(),
+            Self::TimeSpan(v) => f.debug_tuple("TimeSpan").field(v).finish(),
+            Self::Double(v) => f.debug_tuple("Double").field(v).finish(),
+            Self::Single(v) => f.debug_tuple("Single").field(v).finish(),
+            Self::Decimal(v) => f.debug_tuple("Decimal").field(v).finish(),
+            Self::Int16(v) => f.debug_tuple("Int16").field(v).finish(),
+            Self::UInt16(v) => f.debug_tuple("UInt16").field(v).finish(),
+            Self::Byte(v) => f.debug_tuple("Byte").field(v).finish(),
+            Self::SByte(v) => f.debug_tuple("SByte").field(v).finish(),
+            Self::Uri(v) => f.debug_tuple("Uri").field(v).finish(),
+            Self::ScriptBlock(v) => f.debug_tuple("ScriptBlock").field(v).finish(),
+            Self::Xml(v) => f.debug_tuple("Xml").field(v).finish(),
+        }
+    }
 }
 
 impl Display for PsPrimitiveValue {

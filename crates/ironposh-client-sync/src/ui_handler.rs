@@ -41,7 +41,8 @@ impl UIHanlder {
                     let command = cmd.trim();
                     debug!(command = %command, "Received command input");
                     if command.eq_ignore_ascii_case("exit") {
-                        info!("Exit command received, terminating UI loop");
+                        info!("Exit command received, requesting remote shell close");
+                        let _ = self.user_request_tx.send(UserOperation::Close);
                         break Ok(());
                     }
                     if command.is_empty() {
@@ -50,12 +51,10 @@ impl UIHanlder {
                     }
 
                     // Create and invoke pipeline in one operation
-                    let spec = PipelineSpec {
-                        commands: vec![
-                            PipelineCommand::new_script(command.to_string()),
-                            PipelineCommand::new_output_stream(),
-                        ],
-                    };
+                    let spec = PipelineSpec::new(vec![
+                        PipelineCommand::new_script(command.to_string()),
+                        PipelineCommand::new_output_stream(),
+                    ]);
 
                     let uuid = uuid::Uuid::new_v4();
                     info!(command = %command, pipeline_uuid = %uuid, "invoking pipeline with spec");
@@ -69,7 +68,8 @@ impl UIHanlder {
                     continue; // reprompt (like shells)
                 }
                 ReadOutcome::Eof => {
-                    info!("EOF received, terminating UI loop");
+                    info!("EOF received, requesting remote shell close");
+                    let _ = self.user_request_tx.send(UserOperation::Close);
                     break Ok(());
                 }
             }

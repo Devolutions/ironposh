@@ -375,7 +375,7 @@ impl ConnectionPool {
                         conn_id: _,
                     } = encryption_provider;
 
-                    let body = encryption_provider.decrypt(response.body)?;
+                    let body = encryption_provider.decrypt(response.body, &response.headers)?;
                     if response.status_code == 401 {
                         // Recoverable 401 challenges are consumed earlier (in the http
                         // client's auth loop and the channel-binding restart above). A
@@ -492,7 +492,7 @@ impl ConnectionPool {
                     return Ok(ConnectionPoolAccept::SendBack(vec![try_send]));
                 }
 
-                let body = encryption_provider.decrypt(response.body)?;
+                let body = encryption_provider.decrypt(response.body, &response.headers)?;
                 if response.status_code == 401 {
                     // The recoverable re-challenge case is handled above; a 401 here
                     // is a terminal auth rejection. Fail fast rather than stalling.

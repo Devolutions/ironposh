@@ -105,6 +105,49 @@ impl RunspacePool {
         Ok(())
     }
 
+    /// Accept the server's WS-Transfer DeleteResponse.
+    /// Valid only in `Closing` state; transitions the pool to `Closed`.
+    #[instrument(skip(self, soap_envelope), fields(envelope_length = soap_envelope.len()))]
+    pub fn accept_delete_response(
+        &mut self,
+        soap_envelope: &str,
+    ) -> Result<(), crate::PwshCoreError> {
+        if self.state != RunspacePoolState::Closing {
+            return Err(crate::PwshCoreError::InvalidState(
+                "RunspacePool must be in Closing state to accept a delete response",
+            ));
+        }
+
+        let parsed = ironposh_xml::parser::parse(soap_envelope)?;
+        let soap_envelope = SoapEnvelope::from_xml(parsed.root_element())
+            .map_err(crate::PwshCoreError::XmlParsingError)?;
+
+        if let Some(fault_tag) = soap_envelope.body.as_ref().fault.as_ref() {
+            if fault_tag.as_ref().is_invalid_selectors() {
+                // Shell is already gone on the server (e.g. expired or previously deleted).
+                self.mark_closed();
+                info!(
+                    runspace_pool_id = %self.id,
+                    "WS-Man Delete returned InvalidSelectors (shell already absent); marked Closed"
+                );
+                return Ok(());
+            }
+            Self::fault_to_error(&soap_envelope)?;
+        }
+
+        if soap_envelope.body.as_ref().delete.is_none()
+            && !Self::header_action_is(&soap_envelope, &WsAction::DeleteResponse)
+        {
+            return Err(crate::PwshCoreError::InvalidResponse(
+                "No DeleteResponse found in response".into(),
+            ));
+        }
+
+        self.mark_closed();
+        info!(runspace_pool_id = %self.id, "runspace pool closed");
+        Ok(())
+    }
+
     /// Whether the envelope's `a:Action` header equals the given WSMan action.
     fn header_action_is(soap_envelope: &SoapEnvelope<'_>, action: &WsAction) -> bool {
         soap_envelope
@@ -115,7 +158,7 @@ impl RunspacePool {
     }
 
     /// Surface a WSMan SOAP fault as a `SoapFault` error.
-    pub(super) fn fault_to_error(
+    pub(crate) fn fault_to_error(
         soap_envelope: &SoapEnvelope<'_>,
     ) -> Result<(), crate::PwshCoreError> {
         if let Some(fault_tag) = soap_envelope.body.as_ref().fault.as_ref() {
@@ -213,6 +256,8 @@ impl RunspacePool {
                 );
                 // If command state is done, we can remove the pipeline from the pool
                 let pipeline = self.pipelines.remove(&command_state.command_id);
+                self.pending_pipeline_inputs
+                    .remove(&command_state.command_id);
                 if pipeline.is_some() {
                     result.push(AcceptResponsResult::PipelineFinished(PipelineHandle {
                         id: command_state.command_id,
@@ -254,18 +299,55 @@ impl RunspacePool {
         if soap_envelope.body.as_ref().command_response.is_some() {
             let pipeline_id = self.shell.accept_commannd_response(&soap_envelope)?;
 
-            self.pipelines
-                .get_mut(&pipeline_id)
-                .ok_or_else(|| {
+            let overflow_fragments = {
+                let pipeline = self.pipelines.get_mut(&pipeline_id).ok_or_else(|| {
                     crate::PwshCoreError::InvalidResponse(
                         "Pipeline not found for command response".into(),
                     )
-                })?
-                .set_state(PsInvocationState::Running);
+                })?;
+                pipeline.set_state(PsInvocationState::Running);
+                pipeline.mark_ready_for_input();
+                pipeline.take_pending_create_fragments()
+            };
 
-            result.push(AcceptResponsResult::ReceiveResponse {
-                desired_streams: vec![DesiredStream::stdout_for_command(pipeline_id)],
-            });
+            let mut pipeline_send_xmls = if overflow_fragments.is_empty() {
+                Vec::new()
+            } else {
+                self.build_send_envelopes(Some(pipeline_id), "stdin", &overflow_fragments)?
+            };
+
+            // Flush any PipelineInput / EndOfPipelineInput queued while awaiting CommandResponse,
+            // preserving strict order right behind any overflow CreatePipeline fragments.
+            let flushed_inputs = self.flush_pipeline_inputs(pipeline_id)?;
+            let mut key_exchange_sends = Vec::new();
+            for (xmls, then_recv) in flushed_inputs {
+                let is_pool_stream = then_recv
+                    .as_ref()
+                    .is_some_and(|s| s.iter().all(|d| d.command_id().is_none()));
+                if is_pool_stream {
+                    key_exchange_sends.extend(xmls);
+                } else {
+                    pipeline_send_xmls.extend(xmls);
+                }
+            }
+
+            if pipeline_send_xmls.is_empty() {
+                result.push(AcceptResponsResult::ReceiveResponse {
+                    desired_streams: vec![DesiredStream::stdout_for_command(pipeline_id)],
+                });
+            } else {
+                result.push(AcceptResponsResult::SendThenReceive {
+                    send_xmls: pipeline_send_xmls,
+                    desired_streams: vec![DesiredStream::stdout_for_command(pipeline_id)],
+                });
+            }
+
+            if !key_exchange_sends.is_empty() {
+                result.push(AcceptResponsResult::SendThenReceive {
+                    send_xmls: key_exchange_sends,
+                    desired_streams: DesiredStream::runspace_pool_streams(),
+                });
+            }
 
             result.push(AcceptResponsResult::PipelineCreated(PipelineHandle {
                 id: pipeline_id,
@@ -278,18 +360,18 @@ impl RunspacePool {
                 None => {
                     // Don't know what to do with it
                 }
-                Some(id) => match self.pipelines.remove(&id) {
-                    None => {
+                Some(id) => {
+                    if self.pipelines.remove(&id).is_some() {
+                        self.pending_pipeline_inputs.remove(&id);
+                        result.push(AcceptResponsResult::PipelineFinished(PipelineHandle { id }));
+                    } else {
                         warn!(
                             target: "signal",
                             pipeline_id = ?id,
                             "received signal response for unknown pipeline"
                         );
                     }
-                    Some(_) => {
-                        result.push(AcceptResponsResult::PipelineFinished(PipelineHandle { id }));
-                    }
-                },
+                }
             }
         }
 
@@ -320,6 +402,7 @@ impl RunspacePool {
 
                 let finished: Vec<Uuid> = self.pipelines.keys().copied().collect();
                 self.pipelines.clear();
+                self.pending_pipeline_inputs.clear();
 
                 for id in finished {
                     result.push(AcceptResponsResult::PipelineFinished(PipelineHandle { id }));
@@ -343,6 +426,7 @@ impl RunspacePool {
 
                 for id in stopping {
                     self.pipelines.remove(&id);
+                    self.pending_pipeline_inputs.remove(&id);
                     result.push(AcceptResponsResult::PipelineFinished(PipelineHandle { id }));
                 }
 
@@ -474,10 +558,10 @@ impl RunspacePool {
                         let public_key_msg = ironposh_psrp::PublicKey {
                             public_key: public_key_b64,
                         };
-                        let send_xml = self.send_runspace_pool_message(&public_key_msg)?;
+                        let send_xmls = self.send_runspace_pool_message(&public_key_msg)?;
 
                         result.push(AcceptResponsResult::SendThenReceive {
-                            send_xml,
+                            send_xmls,
                             desired_streams: DesiredStream::runspace_pool_streams(),
                         });
                     }
@@ -551,6 +635,35 @@ impl RunspacePool {
                             );
                             result.push(AcceptResponsResult::HostCall(host_call));
                         }
+                        while let Some((uuid, spec)) = self.pending_secure_invokes.pop_front() {
+                            let invoke_xml = self.invoke_spec(uuid, spec)?;
+                            // Send ONLY the Command envelope; Receive(CommandId) is scheduled
+                            // only after CommandResponse confirms command creation.
+                            result.push(AcceptResponsResult::SendOnly {
+                                send_xmls: vec![invoke_xml],
+                            });
+                        }
+                        // Flush any queued PipelineInput / EndOfPipelineInput on already-ready
+                        // pipelines that were waiting for this session key.
+                        let ready_ids: Vec<Uuid> = self
+                            .pending_pipeline_inputs
+                            .keys()
+                            .copied()
+                            .filter(|id| {
+                                self.pipelines
+                                    .get(id)
+                                    .is_some_and(crate::pipeline::Pipeline::is_ready_for_input)
+                            })
+                            .collect();
+                        for id in ready_ids {
+                            for (xmls, then_recv) in self.flush_pipeline_inputs(id)? {
+                                result.push(AcceptResponsResult::SendThenReceive {
+                                    send_xmls: xmls,
+                                    desired_streams: then_recv
+                                        .unwrap_or_else(|| DesiredStream::pipeline_streams(id)),
+                                });
+                            }
+                        }
                     }
                     ironposh_psrp::MessageType::SessionCapability => {
                         debug!(target: "session", "handling SessionCapability message");
@@ -573,6 +686,26 @@ impl RunspacePool {
                             error!(target: "runspace", error = %e, "failed to handle RunspacepoolState");
                             e
                         })?;
+                    }
+                    ironposh_psrp::MessageType::RunspaceAvailability => {
+                        debug!(target: "runspace", "handling RunspaceAvailability message");
+                        let PsValue::Object(obj) = ps_value else {
+                            return Err(crate::PwshCoreError::InvalidResponse(
+                                "Expected RunspaceAvailability as PsValue::Object".into(),
+                            ));
+                        };
+                        let avail = ironposh_psrp::RunspaceAvailability::try_from(obj)?;
+                        result.push(AcceptResponsResult::RunspaceAvailability(avail));
+                    }
+                    ironposh_psrp::MessageType::UserEvent => {
+                        debug!(target: "runspace", "handling UserEvent message");
+                        let PsValue::Object(obj) = ps_value else {
+                            return Err(crate::PwshCoreError::InvalidResponse(
+                                "Expected UserEvent as PsValue::Object".into(),
+                            ));
+                        };
+                        let ev = ironposh_psrp::PsrpUserEvent::try_from(obj)?;
+                        result.push(AcceptResponsResult::PsrpUserEvent(Box::new(ev)));
                     }
                     ironposh_psrp::MessageType::ProgressRecord => {
                         debug!(
@@ -712,6 +845,33 @@ impl RunspacePool {
                                 e
                             })?;
                     }
+                    ironposh_psrp::MessageType::RunspacepoolHostCall => {
+                        debug!(
+                            target: "host_call",
+                            stream_name = ?stream.name(),
+                            "handling RunspacepoolHostCall message"
+                        );
+
+                        let mut ps_value = ps_value;
+                        self.decrypt_secure_strings_in_value(&mut ps_value)?;
+
+                        let host_call =
+                            super::host_call::runspace_pool_host_call_from(ps_value, stream.name())
+                                .map_err(|e| {
+                                    error!(
+                                        target: "host_call",
+                                        error = %e,
+                                        "failed to handle RunspacepoolHostCall"
+                                    );
+                                    e
+                                })?;
+                        debug!(
+                            target: "host_call",
+                            host_call = ?host_call,
+                            "successfully created runspace pool host call"
+                        );
+                        self.dispatch_or_defer_host_call(host_call, &mut result)?;
+                    }
                     ironposh_psrp::MessageType::PipelineHostCall => {
                         debug!(
                             target: "host_call",
@@ -720,6 +880,9 @@ impl RunspacePool {
                             "handling PipelineHostCall message"
                         );
 
+                        let mut ps_value = ps_value;
+                        self.decrypt_secure_strings_in_value(&mut ps_value)?;
+
                         let host_call = self
                             .handle_pipeline_host_call(ps_value, stream.name(), stream.command_id())
                             .map_err(|e| {
@@ -727,43 +890,7 @@ impl RunspacePool {
                                 e
                             })?;
                         debug!(target: "host_call", host_call = ?host_call, "successfully created host call");
-
-                        let needs_session_key = super::host_call::needs_session_key(&host_call);
-
-                        let has_session_key = self
-                            .key_exchange
-                            .as_ref()
-                            .and_then(|s| s.session_key.as_ref())
-                            .is_some();
-
-                        if needs_session_key && !has_session_key {
-                            info!(
-                                target: "key_exchange",
-                                host_call_method = host_call.method_name(),
-                                "deferring host call until PSRP session key is established"
-                            );
-                            self.pending_host_calls.push_back(host_call);
-
-                            if !self.psrp_key_exchange_pending {
-                                self.psrp_key_exchange_pending = true;
-
-                                info!(
-                                    target: "key_exchange",
-                                    "starting client-initiated PSRP key exchange"
-                                );
-                                let public_key_b64 = self.build_public_key_blob_base64()?;
-                                let public_key_msg = ironposh_psrp::PublicKey {
-                                    public_key: public_key_b64,
-                                };
-                                let send_xml = self.send_runspace_pool_message(&public_key_msg)?;
-                                result.push(AcceptResponsResult::SendThenReceive {
-                                    send_xml,
-                                    desired_streams: DesiredStream::runspace_pool_streams(),
-                                });
-                            }
-                        } else {
-                            result.push(AcceptResponsResult::HostCall(host_call));
-                        }
+                        self.dispatch_or_defer_host_call(host_call, &mut result)?;
                     }
                     ironposh_psrp::MessageType::PipelineOutput => {
                         debug!(
@@ -772,6 +899,9 @@ impl RunspacePool {
                             command_id = ?stream.command_id(),
                             "handling PipelineOutput message"
                         );
+
+                        let mut ps_value = ps_value;
+                        self.decrypt_secure_strings_in_value(&mut ps_value)?;
 
                         let output = self.handle_pipeline_output(ps_value)?;
 
@@ -1097,5 +1227,31 @@ impl RunspacePool {
         let pipeline_output = PipelineOutput::from(ps_value);
 
         Ok(pipeline_output)
+    }
+
+    fn dispatch_or_defer_host_call(
+        &mut self,
+        host_call: HostCall,
+        result: &mut Vec<AcceptResponsResult>,
+    ) -> Result<(), PwshCoreError> {
+        let needs_session_key = super::host_call::needs_session_key(&host_call);
+        if needs_session_key && !self.has_session_key() {
+            info!(
+                target: "key_exchange",
+                host_call_method = host_call.method_name(),
+                "deferring host call until PSRP session key is established"
+            );
+            self.pending_host_calls.push_back(host_call);
+
+            if let Some(send_xmls) = self.start_key_exchange_if_needed()? {
+                result.push(AcceptResponsResult::SendThenReceive {
+                    send_xmls,
+                    desired_streams: DesiredStream::runspace_pool_streams(),
+                });
+            }
+        } else {
+            result.push(AcceptResponsResult::HostCall(host_call));
+        }
+        Ok(())
     }
 }

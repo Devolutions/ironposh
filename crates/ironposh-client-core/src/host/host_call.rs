@@ -50,6 +50,20 @@ macro_rules! define_host_methods {
                 }
             }
 
+            /// Convert from runspace-pool host call to typesafe host call
+            pub fn try_from_runspace_pool(rhc: ironposh_psrp::RunspacePoolHostCall) -> Result<Self, HostError> {
+                match rhc.method {
+                    $(
+                        ironposh_psrp::RemoteHostMethodId::$method_name => {
+                            let params: <$method_name as Method>::Params = FromParams::from_params(&rhc.parameters)?;
+                            Ok(HostCall::$method_name {
+                                transport: Transport::new(HostCallScope::RunspacePool, rhc.call_id, params)
+                            })
+                        }
+                    )*
+                }
+            }
+
             /// Get the call ID for this host call
             pub fn call_id(&self) -> i64 {
                 match self {

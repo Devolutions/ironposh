@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use anyhow::Context;
 use futures::channel::mpsc;
 use futures::future::Either;
@@ -18,7 +16,9 @@ use crate::{HostResponse, HttpClient};
 ///
 /// `SendAndThenReceive` and `PendingReceive` are resolved by calling `fire_receive()`
 /// to build the actual Receive request, then returned as `SendBack` with all requests.
-/// Other variants pass through unchanged.
+/// If the target is strictly the runspace-pool stream and a pool-stream `Receive` is
+/// already in flight, reuse that existing poll rather than opening a duplicate one
+/// (MS-WSMV §3.1.4.14).
 fn resolve_deferred_sends(
     output: ActiveSessionOutput,
     active_session: &mut ironposh_client_core::connector::active_session::ActiveSession,
@@ -28,12 +28,22 @@ fn resolve_deferred_sends(
             send_request,
             then_receive_streams,
         } => {
+            let pool_only = then_receive_streams
+                .iter()
+                .all(|s| s.command_id().is_none());
+            if pool_only && active_session.has_outstanding_pool_receive() {
+                return Ok(ActiveSessionOutput::SendBack(vec![send_request]));
+            }
             let recv = active_session
                 .fire_receive(then_receive_streams, None)
                 .context("Failed to build receive after send-then-receive")?;
             Ok(ActiveSessionOutput::SendBack(vec![send_request, recv]))
         }
         ActiveSessionOutput::PendingReceive { desired_streams } => {
+            let pool_only = desired_streams.iter().all(|s| s.command_id().is_none());
+            if pool_only && active_session.has_outstanding_pool_receive() {
+                return Ok(ActiveSessionOutput::Ignore);
+            }
             let recv = active_session
                 .fire_receive(desired_streams, None)
                 .context("Failed to build receive from PendingReceive")?;
@@ -54,47 +64,54 @@ fn launch<C: HttpClient>(
 
 /// Emit a `PoolLifecycleEvent` when the runspace pool state crossed a
 /// disconnect/reconnect boundary since the last observation.
-fn emit_pool_lifecycle_transition(
+pub fn emit_pool_lifecycle_transition(
     prev_state: &mut ironposh_client_core::runspace_pool::RunspacePoolState,
     active_session: &ironposh_client_core::connector::active_session::ActiveSession,
     lifecycle_tx: &mpsc::UnboundedSender<crate::PoolLifecycleEvent>,
 ) {
+    emit_pool_lifecycle_transition_parts(
+        prev_state,
+        active_session.runspace_pool_state(),
+        active_session.shell_id(),
+        lifecycle_tx,
+    );
+}
+
+pub fn emit_pool_lifecycle_transition_parts(
+    prev_state: &mut ironposh_client_core::runspace_pool::RunspacePoolState,
+    state: ironposh_client_core::runspace_pool::RunspacePoolState,
+    shell_id: Option<String>,
+    lifecycle_tx: &mpsc::UnboundedSender<crate::PoolLifecycleEvent>,
+) {
     use ironposh_client_core::runspace_pool::RunspacePoolState;
 
-    let state = active_session.runspace_pool_state();
     if state == *prev_state {
         return;
     }
 
     match (*prev_state, state) {
         (RunspacePoolState::Connecting, RunspacePoolState::Disconnected) => {
-            // The Reconnect request failed and was aborted by the active session.
-            warn!(target: "session", shell_id = ?active_session.shell_id(), "reconnect failed; runspace pool stays disconnected");
-            let _ = lifecycle_tx.unbounded_send(crate::PoolLifecycleEvent::ReconnectFailed {
-                shell_id: active_session.shell_id(),
-            });
+            warn!(target: "session", shell_id = ?shell_id, "reconnect failed; runspace pool stays disconnected");
+            let _ = lifecycle_tx
+                .unbounded_send(crate::PoolLifecycleEvent::ReconnectFailed { shell_id });
         }
         (_, RunspacePoolState::Disconnected) => {
-            info!(target: "session", shell_id = ?active_session.shell_id(), "runspace pool disconnected");
-            let _ = lifecycle_tx.unbounded_send(crate::PoolLifecycleEvent::Disconnected {
-                shell_id: active_session.shell_id(),
-            });
+            info!(target: "session", shell_id = ?shell_id, "runspace pool disconnected");
+            let _ =
+                lifecycle_tx.unbounded_send(crate::PoolLifecycleEvent::Disconnected { shell_id });
         }
         (
             RunspacePoolState::Disconnected | RunspacePoolState::Connecting,
             RunspacePoolState::Opened,
         ) => {
-            info!(target: "session", shell_id = ?active_session.shell_id(), "runspace pool reconnected");
-            let _ = lifecycle_tx.unbounded_send(crate::PoolLifecycleEvent::Reconnected {
-                shell_id: active_session.shell_id(),
-            });
+            info!(target: "session", shell_id = ?shell_id, "runspace pool reconnected");
+            let _ =
+                lifecycle_tx.unbounded_send(crate::PoolLifecycleEvent::Reconnected { shell_id });
         }
         (RunspacePoolState::Disconnecting, RunspacePoolState::Opened) => {
-            // The Disconnect request faulted and was aborted by the active session.
-            warn!(target: "session", shell_id = ?active_session.shell_id(), "disconnect failed; runspace pool stays connected");
-            let _ = lifecycle_tx.unbounded_send(crate::PoolLifecycleEvent::DisconnectFailed {
-                shell_id: active_session.shell_id(),
-            });
+            warn!(target: "session", shell_id = ?shell_id, "disconnect failed; runspace pool stays connected");
+            let _ = lifecycle_tx
+                .unbounded_send(crate::PoolLifecycleEvent::DisconnectFailed { shell_id });
         }
         _ => {}
     }
@@ -112,10 +129,13 @@ pub async fn start_active_session_loop(
     client: impl HttpClient,
     mut user_input_rx: mpsc::Receiver<UserOperation>,
     mut user_output_tx: mpsc::Sender<UserEvent>,
-    mut user_input_tx: mpsc::Sender<UserOperation>,
+    _user_input_tx: mpsc::Sender<UserOperation>,
     host_call_tx: mpsc::UnboundedSender<ironposh_client_core::host::HostCall>,
     mut host_resp_rx: mpsc::UnboundedReceiver<HostResponse>,
     lifecycle_tx: mpsc::UnboundedSender<crate::PoolLifecycleEvent>,
+    session_event_tx: mpsc::UnboundedSender<crate::SessionEvent>,
+    availability_waiters: crate::connection::AvailabilityWaiters,
+    close_acks: crate::connection::CloseAcks,
 ) -> anyhow::Result<()> {
     use ironposh_client_core::connector::active_session::ActiveSessionOutput;
 
@@ -135,7 +155,11 @@ pub async fn start_active_session_loop(
     enum LoopEvent {
         Http(Box<(ConnectionId, anyhow::Result<HttpResponseTargeted>)>),
         User(Box<Option<UserOperation>>),
+        HostResp(Box<Option<HostResponse>>),
     }
+
+    // Track whether the host-response channel is still open so we don't spin on None.
+    let mut host_resp_open = true;
 
     // main single-threaded loop
     loop {
@@ -150,9 +174,17 @@ pub async fn start_active_session_loop(
             };
             futures::pin_mut!(http_next);
 
+            let host_resp_next = if host_resp_open {
+                Either::Left(host_resp_rx.next())
+            } else {
+                Either::Right(futures::future::pending::<Option<HostResponse>>())
+            };
+            futures::pin_mut!(host_resp_next);
+
             futures::select! {
                 ready = http_next => LoopEvent::Http(Box::new(ready)),
                 user_op = user_input_rx.next() => LoopEvent::User(Box::new(user_op)),
+                hr = host_resp_next => LoopEvent::HostResp(Box::new(hr)),
             }
         };
 
@@ -212,48 +244,44 @@ pub async fn start_active_session_loop(
                                     if host_call_tx.unbounded_send(host_call).is_err() {
                                         return Err(anyhow::anyhow!("Host-call channel closed"));
                                     }
-
-                                    let HostResponse {
-                                        call_id,
-                                        scope,
-                                        submission,
-                                    } = host_resp_rx.next().await.ok_or_else(|| {
-                                        anyhow::anyhow!("Host-response channel closed")
-                                    })?;
-
-                                    let step_result = resolve_deferred_sends(
-                                        active_session
-                                            .accept_client_operation(
-                                                UserOperation::SubmitHostResponse {
-                                                    call_id,
-                                                    scope,
-                                                    submission,
-                                                },
-                                            )
-                                            .context("Failed to submit host response")?,
-                                        &mut active_session,
-                                    )?;
-
-                                    match step_result {
-                                        ActiveSessionOutput::SendBack(reqs) => {
-                                            for r in reqs {
-                                                inflight.push(launch(&client, r));
-                                            }
-                                        }
-                                        other => {
-                                            process_session_outputs(
-                                                vec![other],
-                                                &mut user_output_tx,
-                                                &mut user_input_tx,
-                                                &host_call_tx,
-                                                &mut host_resp_rx,
-                                            )
-                                            .await?;
-                                        }
-                                    }
                                 }
                                 ActiveSessionOutput::OperationSuccess => {
                                     trace!(target: "session", "operation completed successfully");
+                                }
+                                ActiveSessionOutput::RunspaceAvailability(avail) => {
+                                    let waiter = availability_waiters
+                                        .lock()
+                                        .expect("availability_waiters poisoned")
+                                        .remove(&avail.call_id);
+                                    if let Some(tx) = waiter {
+                                        let _ = tx.send(Ok(avail));
+                                    } else {
+                                        debug!(
+                                            call_id = avail.call_id,
+                                            "unmatched RunspaceAvailability"
+                                        );
+                                    }
+                                }
+                                ActiveSessionOutput::PoolControlRejected { call_id, reason } => {
+                                    let waiter = availability_waiters
+                                        .lock()
+                                        .expect("availability_waiters poisoned")
+                                        .remove(&call_id);
+                                    if let Some(tx) = waiter {
+                                        let _ = tx.send(Err(reason));
+                                    }
+                                }
+                                ActiveSessionOutput::PsrpUserEvent(ev) => {
+                                    let _ = session_event_tx
+                                        .unbounded_send(crate::SessionEvent::PsrpUserEvent(ev));
+                                }
+                                ActiveSessionOutput::SessionClosed { error } => {
+                                    info!(target: "session", ?error, "remote shell closed; exiting active session loop");
+                                    let outcome = error.map_or(Ok(()), Err);
+                                    for tx in close_acks.lock().await.drain(..) {
+                                        let _ = tx.send(outcome.clone());
+                                    }
+                                    return Ok(());
                                 }
                                 // INVARIANT: resolve_deferred_sends converts these into
                                 // SendBack before they reach here. Surface a recoverable
@@ -296,12 +324,22 @@ pub async fn start_active_session_loop(
                                     &active_session,
                                     &lifecycle_tx,
                                 );
-                                // The pool is back to Opened but the pre-disconnect Receive
-                                // was retired; re-arm polling so the session stays live.
-                                let resume = active_session
-                                    .fire_active_receive()
-                                    .context("Failed to resume receive after aborted disconnect")?;
-                                inflight.push(launch(&client, resume));
+                                if let Some(ActiveSessionOutput::SendBack(reqs)) =
+                                    active_session.take_deferred_close().context(
+                                        "Failed to launch deferred close after aborted disconnect",
+                                    )?
+                                {
+                                    for r in reqs {
+                                        inflight.push(launch(&client, r));
+                                    }
+                                } else {
+                                    // The pool is back to Opened but the pre-disconnect Receive
+                                    // was retired; re-arm polling so the session stays live.
+                                    let resume = active_session.fire_active_receive().context(
+                                        "Failed to resume receive after aborted disconnect",
+                                    )?;
+                                    inflight.push(launch(&client, resume));
+                                }
                             }
                             TransportErrorDisposition::ReconnectAborted => {
                                 warn!(
@@ -316,6 +354,28 @@ pub async fn start_active_session_loop(
                                     &active_session,
                                     &lifecycle_tx,
                                 );
+                                if let Some(ActiveSessionOutput::SendBack(reqs)) =
+                                    active_session.take_deferred_close().context(
+                                        "Failed to launch deferred close after aborted reconnect",
+                                    )?
+                                {
+                                    for r in reqs {
+                                        inflight.push(launch(&client, r));
+                                    }
+                                }
+                            }
+                            TransportErrorDisposition::CloseFailed => {
+                                warn!(
+                                    target: "network",
+                                    conn_id = conn_id.inner(),
+                                    error = %e,
+                                    "transport error during shell close (Delete); exiting active session loop"
+                                );
+                                let msg = format!("WS-Man Delete transport error: {e:#}");
+                                for tx in close_acks.lock().await.drain(..) {
+                                    let _ = tx.send(Err(msg.clone()));
+                                }
+                                return Ok(());
                             }
                         }
                     }
@@ -326,7 +386,11 @@ pub async fn start_active_session_loop(
             LoopEvent::User(user_op) => {
                 debug!(target: "user", "processing user operation");
                 if let Some(user_operation) = *user_op {
-                    debug!(target: "user", operation = ?user_operation, "processing user operation");
+                    debug!(
+                        target: "user",
+                        operation = user_operation.operation_type(),
+                        "processing user operation"
+                    );
 
                     // Note: a Disconnect retires the long-poll Receive connection(s)
                     // internally (ActiveSession tracks them), so a concurrent Command/Send
@@ -362,47 +426,39 @@ pub async fn start_active_session_loop(
                             if host_call_tx.unbounded_send(host_call).is_err() {
                                 return Err(anyhow::anyhow!("Host-call channel closed"));
                             }
-
-                            let HostResponse {
-                                call_id,
-                                scope,
-                                submission,
-                            } = host_resp_rx
-                                .next()
-                                .await
-                                .ok_or_else(|| anyhow::anyhow!("Host-response channel closed"))?;
-
-                            let step_result = resolve_deferred_sends(
-                                active_session
-                                    .accept_client_operation(UserOperation::SubmitHostResponse {
-                                        call_id,
-                                        scope,
-                                        submission,
-                                    })
-                                    .context("Failed to submit host response")?,
-                                &mut active_session,
-                            )?;
-
-                            match step_result {
-                                ActiveSessionOutput::SendBack(reqs) => {
-                                    for r in reqs {
-                                        inflight.push(launch(&client, r));
-                                    }
-                                }
-                                other => {
-                                    process_session_outputs(
-                                        vec![other],
-                                        &mut user_output_tx,
-                                        &mut user_input_tx,
-                                        &host_call_tx,
-                                        &mut host_resp_rx,
-                                    )
-                                    .await?;
-                                }
-                            }
                         }
                         ActiveSessionOutput::OperationSuccess => {
                             trace!(target: "session", "operation completed successfully");
+                        }
+                        ActiveSessionOutput::RunspaceAvailability(avail) => {
+                            let waiter = availability_waiters
+                                .lock()
+                                .expect("availability_waiters poisoned")
+                                .remove(&avail.call_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(Ok(avail));
+                            }
+                        }
+                        ActiveSessionOutput::PoolControlRejected { call_id, reason } => {
+                            let waiter = availability_waiters
+                                .lock()
+                                .expect("availability_waiters poisoned")
+                                .remove(&call_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(Err(reason));
+                            }
+                        }
+                        ActiveSessionOutput::PsrpUserEvent(ev) => {
+                            let _ = session_event_tx
+                                .unbounded_send(crate::SessionEvent::PsrpUserEvent(ev));
+                        }
+                        ActiveSessionOutput::SessionClosed { error } => {
+                            info!(target: "session", ?error, "remote shell already closed; exiting active session loop");
+                            let outcome = error.map_or(Ok(()), Err);
+                            for tx in close_acks.lock().await.drain(..) {
+                                let _ = tx.send(outcome.clone());
+                            }
+                            return Ok(());
                         }
                         ActiveSessionOutput::SendBackError(e) => {
                             error!(target: "session", error = %e, "session step failed");
@@ -424,102 +480,92 @@ pub async fn start_active_session_loop(
                     break; // UI side closed
                 }
             }
-        }
-    }
 
-    Ok(())
-}
-
-/// Process session outputs - handles user events and host calls recursively
-#[instrument(skip_all)]
-async fn process_session_outputs(
-    step_results: Vec<ActiveSessionOutput>,
-    user_output_tx: &mut mpsc::Sender<UserEvent>,
-    user_input_tx: &mut mpsc::Sender<UserOperation>,
-    host_call_tx: &mpsc::UnboundedSender<ironposh_client_core::host::HostCall>,
-    host_resp_rx: &mut mpsc::UnboundedReceiver<HostResponse>,
-) -> anyhow::Result<()> {
-    for step_result in step_results {
-        match step_result {
-            ActiveSessionOutput::Ignore => {
-                // Do nothing
-            }
-            ActiveSessionOutput::SendBack(_)
-            | ActiveSessionOutput::SendAndThenReceive { .. }
-            | ActiveSessionOutput::PendingReceive { .. } => {
-                // This should be handled at the caller level
-                warn!(
-                    "SendBack/SendAndThenReceive/PendingReceive should not reach process_session_outputs"
-                );
-            }
-            ActiveSessionOutput::SendBackError(e) => {
-                error!(target: "session", error = %e, "session step failed");
-                return Err(anyhow::anyhow!("Session step failed: {e}"));
-            }
-            ActiveSessionOutput::UserEvent(event) => {
-                trace!(target: "user", event = ?event, "sending user event");
-                if user_output_tx.send(event).await.is_err() {
-                    return Err(anyhow::anyhow!("User output channel disconnected"));
-                }
-            }
-            ActiveSessionOutput::HostCall(host_call) => {
-                debug!(host_call = ?host_call.method_name(), call_id = host_call.call_id(), scope = ?host_call.scope());
-
-                // Forward to consumer
-                if host_call_tx.unbounded_send(host_call).is_err() {
-                    return Err(anyhow::anyhow!("Host-call channel closed"));
-                }
-
-                let next = host_resp_rx.next();
-
-                let Ok(next) = with_timeout(next, Duration::from_secs(5)).await else {
-                    error!("Timed out waiting for host response");
-                    continue;
-                };
-
-                // Await the consumer's reply
-                let HostResponse {
+            // 3) host call responses (non-blocking relative to HTTP, user ops, Close, and nested pipelines)
+            LoopEvent::HostResp(host_resp) => {
+                if let Some(HostResponse {
                     call_id,
                     scope,
                     submission,
-                } = next.ok_or_else(|| anyhow::anyhow!("Host-response channel closed"))?;
-
-                if user_input_tx
-                    .send(UserOperation::SubmitHostResponse {
-                        call_id,
-                        scope,
-                        submission,
-                    })
-                    .await
-                    .is_err()
+                }) = *host_resp
                 {
-                    return Err(anyhow::anyhow!("User input channel disconnected"));
+                    let step_result = resolve_deferred_sends(
+                        active_session
+                            .accept_client_operation(UserOperation::SubmitHostResponse {
+                                call_id,
+                                scope,
+                                submission,
+                            })
+                            .context("Failed to submit host response")?,
+                        &mut active_session,
+                    )?;
+
+                    match step_result {
+                        ActiveSessionOutput::SendBack(reqs) => {
+                            for r in reqs {
+                                inflight.push(launch(&client, r));
+                            }
+                        }
+                        ActiveSessionOutput::OperationSuccess | ActiveSessionOutput::Ignore => {}
+                        ActiveSessionOutput::SendBackError(e) => {
+                            error!(target: "session", error = %e, "host response step failed");
+                            return Err(anyhow::anyhow!("Session step failed: {e}"));
+                        }
+                        ActiveSessionOutput::UserEvent(event) => {
+                            if user_output_tx.send(event).await.is_err() {
+                                return Err(anyhow::anyhow!("User output channel disconnected"));
+                            }
+                        }
+                        ActiveSessionOutput::HostCall(hc) => {
+                            if host_call_tx.unbounded_send(hc).is_err() {
+                                return Err(anyhow::anyhow!("Host-call channel closed"));
+                            }
+                        }
+                        ActiveSessionOutput::RunspaceAvailability(avail) => {
+                            let waiter = availability_waiters
+                                .lock()
+                                .expect("availability_waiters poisoned")
+                                .remove(&avail.call_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(Ok(avail));
+                            }
+                        }
+                        ActiveSessionOutput::PoolControlRejected { call_id, reason } => {
+                            let waiter = availability_waiters
+                                .lock()
+                                .expect("availability_waiters poisoned")
+                                .remove(&call_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(Err(reason));
+                            }
+                        }
+                        ActiveSessionOutput::PsrpUserEvent(ev) => {
+                            let _ = session_event_tx
+                                .unbounded_send(crate::SessionEvent::PsrpUserEvent(ev));
+                        }
+                        ActiveSessionOutput::SessionClosed { error } => {
+                            let outcome = error.map_or(Ok(()), Err);
+                            for tx in close_acks.lock().await.drain(..) {
+                                let _ = tx.send(outcome.clone());
+                            }
+                            return Ok(());
+                        }
+                        ActiveSessionOutput::SendAndThenReceive { .. }
+                        | ActiveSessionOutput::PendingReceive { .. } => {
+                            anyhow::bail!(
+                                "internal error: unresolved deferred session output reached the loop"
+                            );
+                        }
+                    }
+                } else {
+                    host_resp_open = false;
+                    debug!("Host-response channel closed");
                 }
-            }
-            ActiveSessionOutput::OperationSuccess => {
-                trace!(target: "session", "operation completed successfully");
             }
         }
     }
+
     Ok(())
-}
-
-#[derive(Debug)]
-pub struct Timeout;
-
-pub async fn with_timeout<F, T>(fut: F, dur: Duration) -> Result<T, Timeout>
-where
-    F: Future<Output = T>,
-{
-    let timeout = futures_timer::Delay::new(dur);
-
-    futures::pin_mut!(timeout);
-    futures::pin_mut!(fut);
-
-    match futures::future::select(fut, timeout).await {
-        Either::Left((val, _sleep)) => Ok(val),
-        Either::Right((_unit, _fut)) => Err(Timeout),
-    }
 }
 
 #[cfg(test)]
@@ -554,6 +600,7 @@ mod tests {
         Receive,
         Disconnect,
         Reconnect,
+        Delete,
     }
 
     struct SentRequest {
@@ -599,6 +646,7 @@ mod tests {
         let (host_call_tx, _host_call_rx) = mpsc::unbounded();
         let (_host_resp_tx, host_resp_rx) = mpsc::unbounded();
         let (lifecycle_tx, _lifecycle_rx) = mpsc::unbounded();
+        let (session_event_tx, _session_event_rx) = mpsc::unbounded();
 
         let session = start_active_session_loop(
             initial_receive,
@@ -610,6 +658,9 @@ mod tests {
             host_call_tx,
             host_resp_rx,
             lifecycle_tx,
+            session_event_tx,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
         );
         futures::pin_mut!(session);
 
@@ -671,6 +722,7 @@ mod tests {
         let (host_call_tx, _host_call_rx) = mpsc::unbounded();
         let (_host_resp_tx, host_resp_rx) = mpsc::unbounded();
         let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded();
+        let (session_event_tx, _session_event_rx) = mpsc::unbounded();
 
         let session = start_active_session_loop(
             initial_receive,
@@ -682,6 +734,9 @@ mod tests {
             host_call_tx,
             host_resp_rx,
             lifecycle_tx,
+            session_event_tx,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
         );
         futures::pin_mut!(session);
 
@@ -733,6 +788,7 @@ mod tests {
         let (host_call_tx, _host_call_rx) = mpsc::unbounded();
         let (_host_resp_tx, host_resp_rx) = mpsc::unbounded();
         let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded();
+        let (session_event_tx, _session_event_rx) = mpsc::unbounded();
 
         let session = start_active_session_loop(
             initial_receive,
@@ -744,6 +800,9 @@ mod tests {
             host_call_tx,
             host_resp_rx,
             lifecycle_tx,
+            session_event_tx,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
         );
         futures::pin_mut!(session);
 
@@ -798,6 +857,7 @@ mod tests {
         let (host_call_tx, _host_call_rx) = mpsc::unbounded();
         let (_host_resp_tx, host_resp_rx) = mpsc::unbounded();
         let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded();
+        let (session_event_tx, _session_event_rx) = mpsc::unbounded();
 
         let session = start_active_session_loop(
             initial_receive,
@@ -809,6 +869,9 @@ mod tests {
             host_call_tx,
             host_resp_rx,
             lifecycle_tx,
+            session_event_tx,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
         );
         futures::pin_mut!(session);
 
@@ -890,6 +953,7 @@ mod tests {
         let (host_call_tx, _host_call_rx) = mpsc::unbounded();
         let (_host_resp_tx, host_resp_rx) = mpsc::unbounded();
         let (lifecycle_tx, _lifecycle_rx) = mpsc::unbounded();
+        let (session_event_tx, _session_event_rx) = mpsc::unbounded();
 
         let session = start_active_session_loop(
             initial_receive,
@@ -901,6 +965,9 @@ mod tests {
             host_call_tx,
             host_resp_rx,
             lifecycle_tx,
+            session_event_tx,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
         );
         futures::pin_mut!(session);
 
@@ -919,6 +986,74 @@ mod tests {
             Poll::Pending => {
                 panic!("transport error in Opened state must terminate the session loop")
             }
+        }
+    }
+
+    #[test]
+    fn close_sends_delete_tolerates_dying_receive_and_exits_cleanly() {
+        let (active_session, initial_receive) = establish_active_session();
+        let (sent_tx, sent_rx) = std_mpsc::channel();
+        let client = ControlledHttpClient { sent_tx };
+        let (mut user_input_tx, user_input_rx) = mpsc::channel(8);
+        let (user_output_tx, _user_output_rx) = mpsc::channel(8);
+        let (host_call_tx, _host_call_rx) = mpsc::unbounded();
+        let (_host_resp_tx, host_resp_rx) = mpsc::unbounded();
+        let (lifecycle_tx, _lifecycle_rx) = mpsc::unbounded();
+        let (session_event_tx, _session_event_rx) = mpsc::unbounded();
+
+        let session = start_active_session_loop(
+            initial_receive,
+            active_session,
+            client,
+            user_input_rx,
+            user_output_tx,
+            user_input_tx.clone(),
+            host_call_tx,
+            host_resp_rx,
+            lifecycle_tx,
+            session_event_tx,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
+        );
+        futures::pin_mut!(session);
+
+        assert_pending(poll_session(session.as_mut()));
+        let dying_receive = recv_request(&sent_rx);
+        assert_eq!(dying_receive.kind, RequestKind::Receive);
+
+        user_input_tx
+            .try_send(UserOperation::Close)
+            .expect("send Close operation");
+        assert_pending(poll_session(session.as_mut()));
+        let delete_req = recv_request(&sent_rx);
+        assert_eq!(delete_req.kind, RequestKind::Delete);
+
+        // Straggler Receive dies while Delete is in flight — must be tolerated.
+        dying_receive
+            .responder
+            .send(Err(anyhow::anyhow!("connection reset by peer")))
+            .expect("fail dying receive");
+        assert_pending(poll_session(session.as_mut()));
+
+        // Server answers with WS-Transfer DeleteResponse (empty body + action header).
+        let delete_resp = r#"<s:Envelope xml:lang="en-US"
+    xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+    xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+    <s:Header>
+        <a:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/DeleteResponse</a:Action>
+        <a:MessageID>uuid:6C334787-EF2C-40E4-992F-DE4599ED2505</a:MessageID>
+    </s:Header>
+    <s:Body/>
+</s:Envelope>"#;
+        delete_req
+            .responder
+            .send(Ok(xml_response(delete_req.conn_id, delete_resp.to_owned())))
+            .expect("complete Delete request");
+
+        match poll_session(session.as_mut()) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => panic!("session loop failed on clean close: {e:#}"),
+            Poll::Pending => panic!("session loop must exit cleanly once DeleteResponse arrives"),
         }
     }
 
@@ -1024,6 +1159,8 @@ mod tests {
             RequestKind::Reconnect
         } else if body.contains("http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive") {
             RequestKind::Receive
+        } else if body.contains("http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete") {
+            RequestKind::Delete
         } else {
             panic!("unexpected request body: {body}");
         }

@@ -60,10 +60,13 @@ impl EncryptionProvider {
         }
     }
 
-    /// High-level method to encrypt a string into an HttpBody
+    /// High-level method to encrypt a string into an `HttpBody`.
+    ///
+    /// Per MS-WSMV §§2.2.9.1.1–2.2.9.1.2, Negotiate/Kerberos/NTLM HTTP sealing
+    /// emits a single `multipart/encrypted` message regardless of payload size
+    /// (`multipart/x-multi-encrypted` 16 KiB chunking is specific to CredSSP).
     #[instrument(skip(self, data))]
     pub fn encrypt(&mut self, data: &str) -> Result<HttpBody, PwshCoreError> {
-        // Exact UTF-8 byte length of the ORIGINAL SOAP prior to sealing
         let plain_len = data.len();
 
         debug!(
@@ -72,62 +75,29 @@ impl EncryptionProvider {
             "Encrypting XML body"
         );
 
-        // Keep `data` intact so we can return it if wrap is skipped; encrypt a copy of the bytes
-        let mut sealed_bytes = data.as_bytes().to_vec();
+        if !self.require_encryption {
+            debug!("Encryption not required, returning original XML body");
+            return Ok(HttpBody::Xml(data.to_owned()));
+        }
 
-        // Perform SSPI/NTLM sealing
+        let mut sealed_bytes = data.as_bytes().to_vec();
         let token = match self.wrap(&mut sealed_bytes)? {
             EncryptionResult::Encrypted { token } => token,
             EncryptionResult::EncryptionNotPerformed => {
-                debug!("Encryption not performed, returning original XML body");
                 return Ok(HttpBody::Xml(data.to_owned()));
             }
         };
 
-        // 4-byte little-endian length prefix for the verifier token
-        let token_len_le = (token.len() as u32).to_le_bytes();
-
-        // (Capacity hint only)
-        let body_len = 128 + 64 + token.len() + sealed_bytes.len() + ENCRYPTION_BOUNDARY.len() * 4;
-
-        debug!(
-            encrypted_len = sealed_bytes.len(),
-            token_len = token.len(),
-            body_len,
-            "Assembling encrypted HTTP body"
+        let mut body: Vec<u8> = Vec::with_capacity(
+            128 + 64 + token.len() + sealed_bytes.len() + ENCRYPTION_BOUNDARY.len() * 4,
         );
-
-        // Assemble the multipart/encrypted body EXACTLY (CRLF everywhere)
-        let mut body: Vec<u8> = Vec::with_capacity(body_len);
-
-        // Part 1 — metadata only
-        write_str(&mut body, "--");
-        write_str(&mut body, ENCRYPTION_BOUNDARY);
-        write_crlf(&mut body);
-        write_str(
+        append_encrypted_part(
             &mut body,
-            "Content-Type: application/HTTP-SPNEGO-session-encrypted",
+            ENCRYPTION_BOUNDARY,
+            plain_len,
+            &token,
+            &sealed_bytes,
         );
-        write_crlf(&mut body);
-        write_str(
-            &mut body,
-            "OriginalContent: type=application/soap+xml;charset=UTF-8;Length=",
-        );
-        write_str(&mut body, &plain_len.to_string());
-        write_crlf(&mut body); // end of headers for part 1 (no body)
-
-        // Part 2 — binary payload (security trailer + ciphertext)
-        write_str(&mut body, "--");
-        write_str(&mut body, ENCRYPTION_BOUNDARY);
-        write_crlf(&mut body);
-        write_str(&mut body, "Content-Type: application/octet-stream");
-        // IMPORTANT: do NOT add Content-Transfer-Encoding
-        write_crlf(&mut body); // end of headers for part 2
-
-        // 4-byte length + token + sealed data
-        body.extend_from_slice(&token_len_le);
-        body.extend_from_slice(&token);
-        body.extend_from_slice(&sealed_bytes);
 
         // Closing boundary (no extra CRLF before it)
         write_str(&mut body, "--");
@@ -138,104 +108,116 @@ impl EncryptionProvider {
         Ok(HttpBody::Encrypted(body))
     }
 
-    /// High-level method to decrypt an HttpBody into a string
-    #[instrument(skip(self, data))]
-    pub fn decrypt(&mut self, data: HttpBody) -> Result<String, PwshCoreError> {
+    /// High-level method to decrypt an `HttpBody` into a UTF-8 XML string.
+    ///
+    /// Supports both single-part `multipart/encrypted` and multi-part
+    /// `multipart/x-multi-encrypted` responses, honoring the `boundary=`
+    /// parameter from `headers` (falling back to `ENCRYPTION_BOUNDARY`).
+    #[instrument(skip(self, data, headers))]
+    pub fn decrypt(
+        &mut self,
+        data: HttpBody,
+        headers: &[(String, String)],
+    ) -> Result<String, PwshCoreError> {
         info!(
             body_type = ?data,
             "Decrypting HTTP body"
         );
-        let HttpBody::Encrypted(encrypted_data) = data else {
-            debug!("Body is not encrypted, returning as-is");
-            return Ok(data.as_str()?.to_owned());
+        let encrypted_data = match data {
+            HttpBody::Encrypted(bytes) | HttpBody::MultiEncrypted(bytes) => bytes,
+            other => {
+                debug!("Body is not encrypted, returning as-is");
+                return Ok(other.as_str()?.to_owned());
+            }
         };
         debug!(
             encrypted_data_len = encrypted_data.len(),
             "Processing encrypted HTTP body"
         );
 
-        // Parse the multipart/encrypted body to extract the binary payload
-        let binary_payload = extract_binary_payload(&encrypted_data)?;
-
-        debug!(
-            payload_len = binary_payload.len(),
-            "Extracted binary payload from multipart body"
-        );
-
-        // The binary payload contains: 4-byte length + token + encrypted data
-        if binary_payload.len() < 4 {
-            return Err(PwshCoreError::InternalError(
-                "Binary payload too short to contain length prefix".to_string(),
+        // Reject CredSSP TLS-record framing explicitly rather than feeding it to SPNEGO unwrap.
+        if find_subsequence_ascii_case_insensitive(
+            &encrypted_data,
+            b"application/HTTP-CredSSP-session-encrypted",
+        )
+        .is_some()
+        {
+            return Err(PwshCoreError::Auth(
+                "CredSSP encrypted payloads (application/HTTP-CredSSP-session-encrypted) are not supported",
             ));
         }
 
-        // Read the 4-byte little-endian length prefix
-        let token_len = u32::from_le_bytes([
-            binary_payload[0],
-            binary_payload[1],
-            binary_payload[2],
-            binary_payload[3],
-        ]) as usize;
+        let boundary = HttpBody::extract_multipart_boundary(headers)
+            .unwrap_or_else(|| ENCRYPTION_BOUNDARY.to_owned());
 
-        debug!(token_len, "Read token length from binary payload");
-
-        if binary_payload.len() < 4 + token_len {
-            return Err(PwshCoreError::InternalError(format!(
-                "Binary payload too short: expected at least {} bytes, got {}",
-                4 + token_len,
-                binary_payload.len()
-            )));
-        }
-
-        // Extract the token (security trailer)
-        let token = &binary_payload[4..4 + token_len];
+        let binary_payloads = extract_binary_payloads(&encrypted_data, &boundary)?;
         debug!(
-            token_len = token.len(),
-            token_bytes = ?&token[..token.len().min(16)].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>(),
-            "Extracted security token"
+            part_count = binary_payloads.len(),
+            %boundary,
+            "Extracted encrypted binary payload parts"
         );
 
-        // Extract the encrypted data (skip 4-byte length prefix + token)
-        let encrypted_data_start = 4 + token_len;
-        let mut encrypted_data = binary_payload[encrypted_data_start..].to_vec();
+        let mut all_decrypted = Vec::new();
 
-        debug!(
-            encrypted_data_len = encrypted_data.len(),
-            encrypted_bytes = ?&encrypted_data[..encrypted_data.len().min(16)],
-            "Extracted encrypted data for decryption"
-        );
+        for (part_idx, binary_payload) in binary_payloads.iter().enumerate() {
+            if binary_payload.len() < 4 {
+                return Err(PwshCoreError::InternalError(format!(
+                    "Binary payload part {part_idx} too short to contain length prefix"
+                )));
+            }
 
-        match self.unwrap(token, &mut encrypted_data)? {
-            DecryptionResult::Decrypted(items) => {
-                let decrypted = String::from_utf8(items).map_err(|e| {
-                    PwshCoreError::InternalError(format!("Failed to decode decrypted body: {e}"))
-                })?;
+            let token_len = u32::from_le_bytes([
+                binary_payload[0],
+                binary_payload[1],
+                binary_payload[2],
+                binary_payload[3],
+            ]) as usize;
 
-                // Log the full decrypted content at debug level for all responses
-                // and at info level for error responses to help with debugging
-                if decrypted.contains("<s:Fault")
-                    || decrypted.contains("HTTP 5")
-                    || decrypted.contains("Error")
-                {
-                    warn!(
-                        xml_decrypted = %decrypted,
-                        decrypted_len = decrypted.len(),
-                        "decrypted XML body contains error content"
-                    );
-                } else {
-                    debug!(
-                        xml_decrypted = decrypted.as_str(),
-                        decrypted_len = decrypted.len(),
-                        "Successfully decrypted XML body"
-                    );
+            debug!(part_idx, token_len, "Read token length from binary payload");
+
+            if binary_payload.len() < 4 + token_len {
+                return Err(PwshCoreError::InternalError(format!(
+                    "Binary payload part {part_idx} too short: expected at least {} bytes, got {}",
+                    4 + token_len,
+                    binary_payload.len()
+                )));
+            }
+
+            let token = &binary_payload[4..4 + token_len];
+            let mut ciphertext = binary_payload[4 + token_len..].to_vec();
+
+            match self.unwrap(token, &mut ciphertext)? {
+                DecryptionResult::Decrypted(items) => {
+                    all_decrypted.extend_from_slice(&items);
                 }
-
-                Ok(decrypted)
-            }
-            DecryptionResult::DecryptionNotPerformed => {
-                Err(PwshCoreError::InvalidState("Decryption was not performed"))
+                DecryptionResult::DecryptionNotPerformed => {
+                    return Err(PwshCoreError::InvalidState("Decryption was not performed"));
+                }
             }
         }
+
+        let decrypted = String::from_utf8(all_decrypted).map_err(|e| {
+            PwshCoreError::InternalError(format!("Failed to decode decrypted body: {e}"))
+        })?;
+
+        if decrypted.contains("<s:Fault")
+            || decrypted.contains("HTTP 5")
+            || decrypted.contains("Error")
+        {
+            warn!(
+                xml_decrypted = %decrypted,
+                decrypted_len = decrypted.len(),
+                "decrypted XML body contains error content"
+            );
+        } else {
+            debug!(
+                xml_decrypted = decrypted.as_str(),
+                decrypted_len = decrypted.len(),
+                "Successfully decrypted XML body"
+            );
+        }
+
+        Ok(decrypted)
     }
 
     /// Extract the binary payload from a multipart/encrypted HTTP body
@@ -282,93 +264,111 @@ impl EncryptionProvider {
     }
 }
 
-#[instrument(skip(data), fields(data_len = data.len()))]
-fn extract_binary_payload(data: &[u8]) -> Result<Vec<u8>, PwshCoreError> {
-    debug!("Starting multipart body parsing");
+fn append_encrypted_part(
+    body: &mut Vec<u8>,
+    boundary: &str,
+    plain_len: usize,
+    token: &[u8],
+    sealed_bytes: &[u8],
+) {
+    let token_len_le = (token.len() as u32).to_le_bytes();
 
-    // Convert to string for logging multipart structure
-    let data_str = String::from_utf8_lossy(data);
-    debug!(
-        multipart_preview = %data_str.chars().take(200).collect::<String>(),
-        "Multipart body preview"
+    // Part A — metadata only
+    write_str(body, "--");
+    write_str(body, boundary);
+    write_crlf(body);
+    write_str(
+        body,
+        "Content-Type: application/HTTP-SPNEGO-session-encrypted",
     );
+    write_crlf(body);
+    write_str(
+        body,
+        "OriginalContent: type=application/soap+xml;charset=UTF-8;Length=",
+    );
+    write_str(body, &plain_len.to_string());
+    write_crlf(body);
 
-    // Be a little tolerant of different formats:
+    // Part B — binary payload (4-byte token length + security trailer + ciphertext)
+    write_str(body, "--");
+    write_str(body, boundary);
+    write_crlf(body);
+    write_str(body, "Content-Type: application/octet-stream");
+    write_crlf(body);
+
+    body.extend_from_slice(&token_len_le);
+    body.extend_from_slice(token);
+    body.extend_from_slice(sealed_bytes);
+}
+
+/// Extract all `application/octet-stream` binary payloads from a single-part
+/// (`multipart/encrypted`) or multi-part (`multipart/x-multi-encrypted`) body.
+#[instrument(skip(data), fields(data_len = data.len(), %boundary))]
+fn extract_binary_payloads(data: &[u8], boundary: &str) -> Result<Vec<Vec<u8>>, PwshCoreError> {
+    let delimiter = format!("--{boundary}");
+    let delim_bytes = delimiter.as_bytes();
     let header_patterns: &[&[u8]] = &[
         b"Content-Type: application/octet-stream",
         b"Content-Type:application/octet-stream",
     ];
 
-    for (pattern_idx, pattern) in header_patterns.iter().enumerate() {
-        debug!(
-            pattern_idx = pattern_idx,
-            pattern = %String::from_utf8_lossy(pattern),
-            "Searching for header pattern"
-        );
+    let mut payloads = Vec::new();
+    let mut cursor = 0usize;
 
-        let Some(header_pos) = find_subsequence(data, pattern) else {
-            debug!(pattern_idx = pattern_idx, "Header pattern not found");
-            continue;
+    while cursor < data.len() {
+        // Find the next occurrence of an octet-stream header (case-insensitive).
+        let Some((rel_pos, pat_len)) = header_patterns
+            .iter()
+            .filter_map(|pat| {
+                find_subsequence_ascii_case_insensitive(&data[cursor..], pat)
+                    .map(|pos| (pos, pat.len()))
+            })
+            .min_by_key(|(pos, _)| *pos)
+        else {
+            break;
         };
 
-        debug!(
-            pattern_idx = pattern_idx,
-            header_pos = header_pos,
-            "Found header pattern"
-        );
+        let header_pos = cursor + rel_pos;
+        let mut binary_start = header_pos + pat_len;
+        if data[binary_start..].starts_with(b"\r\n") {
+            binary_start += 2;
+        } else if data[binary_start..].starts_with(b"\n") {
+            binary_start += 1;
+        }
 
-        let mut binary_start = header_pos + pattern.len();
-
-        binary_start += "\r\n".len(); // CRLF after header
-
-        // Find the next boundary to determine where the binary data ends
-        let boundary = format!("--{ENCRYPTION_BOUNDARY}");
-        let boundary_bytes = boundary.as_bytes();
-        let closing_boundary = format!("--{ENCRYPTION_BOUNDARY}--");
-        let closing_boundary_bytes = closing_boundary.as_bytes();
-
-        debug!(
-            boundary = %boundary,
-            closing_boundary = %closing_boundary,
-            binary_start = binary_start,
-            "Looking for boundaries to determine binary data range"
-        );
-
-        // Look for either the next boundary or the closing boundary
-        let binary_end = find_subsequence(&data[binary_start..], boundary_bytes).map_or_else(
-            || {
-                find_subsequence(&data[binary_start..], closing_boundary_bytes).map_or_else(
-                    || {
-                        debug!("No boundary found, using end of data");
-                        data.len()
-                    },
-                    |closing_pos| {
-                        debug!(closing_pos = closing_pos, "Found closing boundary");
-                        binary_start + closing_pos
-                    },
-                )
-            },
-            |next_boundary_pos| {
-                debug!(next_boundary_pos = next_boundary_pos, "Found next boundary");
-                binary_start + next_boundary_pos
-            },
-        );
+        // End of this binary part is the next `--{boundary}` (which also matches `--{boundary}--`).
+        let binary_end = find_subsequence(&data[binary_start..], delim_bytes)
+            .map_or(data.len(), |pos| binary_start + pos);
 
         if binary_end > binary_start {
-            let payload_len = binary_end - binary_start;
-            debug!(
-                binary_start = binary_start,
-                binary_end = binary_end,
-                payload_len = payload_len,
-                "Successfully extracted binary payload"
-            );
-            return Ok(data[binary_start..binary_end].to_vec());
+            payloads.push(data[binary_start..binary_end].to_vec());
+        }
+
+        cursor = binary_end;
+        // Stop if we reached the closing `--{boundary}--`.
+        if data[cursor..].starts_with(delim_bytes)
+            && data[cursor + delim_bytes.len()..].starts_with(b"--")
+        {
+            break;
+        }
+        if cursor < data.len() {
+            cursor += delim_bytes.len();
         }
     }
 
-    Err(PwshCoreError::InternalError(
-        "Could not find binary payload in multipart body".to_string(),
-    ))
+    if payloads.is_empty() {
+        return Err(PwshCoreError::InternalError(
+            "Could not find binary payload in multipart body".to_string(),
+        ));
+    }
+
+    Ok(payloads)
+}
+
+#[cfg(test)]
+fn extract_binary_payload(data: &[u8]) -> Result<Vec<u8>, PwshCoreError> {
+    let mut payloads = extract_binary_payloads(data, ENCRYPTION_BOUNDARY)?;
+    Ok(payloads.remove(0))
 }
 
 #[inline]
@@ -392,6 +392,17 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
 
     (0..=(haystack.len() - needle.len())).find(|&i| haystack[i..i + needle.len()] == *needle)
+}
+
+fn find_subsequence_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=(haystack.len() - needle.len()))
+        .find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
 #[cfg(test)]
@@ -502,5 +513,39 @@ mod tests {
         } else {
             println!("octet-stream header NOT found");
         }
+    }
+
+    #[test]
+    fn extracts_all_parts_from_multi_encrypted_body_with_custom_boundary() {
+        let boundary = "Custom-WinRM-Boundary";
+        let mut body = Vec::new();
+        append_encrypted_part(&mut body, boundary, 5, b"tok1", b"part1");
+        append_encrypted_part(&mut body, boundary, 6, b"tok22", b"part22");
+        append_encrypted_part(&mut body, boundary, 7, b"tok333", b"part333");
+        write_str(&mut body, "--");
+        write_str(&mut body, boundary);
+        write_str(&mut body, "--");
+        write_crlf(&mut body);
+
+        let headers = vec![(
+            "Content-Type".to_owned(),
+            format!(
+                r#"multipart/x-multi-encrypted;protocol="application/HTTP-SPNEGO-session-encrypted";boundary="{boundary}""#
+            ),
+        )];
+        assert!(HttpBody::is_encrypted_content_type(&headers[0].1));
+        assert_eq!(
+            HttpBody::extract_multipart_boundary(&headers).as_deref(),
+            Some(boundary)
+        );
+
+        let parts = extract_binary_payloads(&body, boundary).expect("extract all parts");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(&parts[0][4..8], b"tok1");
+        assert_eq!(&parts[0][8..], b"part1");
+        assert_eq!(&parts[1][4..9], b"tok22");
+        assert_eq!(&parts[1][9..], b"part22");
+        assert_eq!(&parts[2][4..10], b"tok333");
+        assert_eq!(&parts[2][10..], b"part333");
     }
 }

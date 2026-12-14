@@ -82,6 +82,7 @@ impl From<WasmWinRmConfig> for WinRmConfig {
             raw_ui_enabled,
             force_insecure,
             configuration_name,
+            connect_shell_id: _,
         } = config;
 
         let size = Size {
@@ -380,6 +381,7 @@ mod tests {
             raw_ui_enabled: Some(true),
             force_insecure: None,
             configuration_name: None,
+            connect_shell_id: None,
         };
 
         let winrm: WinRmConfig = cfg.into();
@@ -409,6 +411,7 @@ mod tests {
             raw_ui_enabled: Some(true),
             force_insecure: None,
             configuration_name: Some("MyJEAEndpoint".to_string()),
+            connect_shell_id: None,
         };
 
         let winrm: WinRmConfig = cfg.into();

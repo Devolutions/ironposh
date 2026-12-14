@@ -137,6 +137,11 @@ impl Properties {
         self.entries.iter()
     }
 
+    /// Iterate every property value (both member sets), in name order.
+    pub fn values(&self) -> impl Iterator<Item = &PsValue> {
+        self.entries.values().map(|p| &p.value)
+    }
+
     /// Mutably iterate every property value (both member sets), in name order.
     /// The names and kinds are fixed; only values can be edited in place.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut PsValue> {

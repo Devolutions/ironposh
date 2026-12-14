@@ -425,8 +425,15 @@ async fn run_scenario(
     kill_after: Option<Duration>,
 ) -> ScenarioResult {
     let server = std::sync::Arc::new(FakeWinRmServer::new(scripts.clone()));
-    let (client, host_io, mut session_events, task) = RemoteAsyncPowershellClient::open_task_serial(
+    let ironposh_async::client::OpenedSession {
+        client,
+        host_io,
+        mut session_events,
+        lifecycle_events: _lifecycle_events,
+        connection_task: task,
+    } = RemoteAsyncPowershellClient::open_task_serial(
         serial_config(),
+        None,
         SharedServer(server.clone()),
     );
 

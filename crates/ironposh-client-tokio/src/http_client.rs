@@ -343,7 +343,7 @@ impl ReqwestHttpClient {
         // Add body if present
         if let Some(body) = &request.body {
             match body {
-                HttpBody::Encrypted(bytes) => {
+                HttpBody::Encrypted(bytes) | HttpBody::MultiEncrypted(bytes) => {
                     debug!(body_length = bytes.len(), "sending encrypted body as bytes");
                     req_builder = req_builder.body(bytes.clone());
                 }
@@ -383,7 +383,7 @@ impl ReqwestHttpClient {
             .map_or_else(String::new, |(_, v)| v.to_lowercase());
 
         tracing::info!("Reading response body");
-        let body = if content_type.contains("multipart/encrypted") {
+        let body = if HttpBody::is_encrypted_content_type(&content_type) {
             debug!("reading encrypted response as binary data");
             let bytes = response
                 .bytes()
